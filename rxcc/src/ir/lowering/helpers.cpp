@@ -11,20 +11,18 @@ namespace rx {
 // 登记先于函数体生成，因此递归类型在生成时能直接引用自身或尚未展开的对方。
 ir::IRFunctionId
 GenerationContext::request_helper(HelperKind kind, const SemanticType &type) {
-    // 操作种类同时进入缓存键、符号前缀和签名，clone_T 与 eq_T 不会串用。
+    // 比较完整语义类型，同时区分 clone 和相等，递归请求可复用已登记身份。
+    for (const auto &helper : helpers_)
+        if (helper.kind == kind && helper.type.same_type(type))
+            return helper.function;
     const bool is_clone = kind == HelperKind::Clone;
-    const auto key =
-        std::string(is_clone ? "clone:" : "eq:") + type_identity_key(type);
-    if (const auto found = helper_indices_.find(key); found != helper_indices_.end())
-        return helpers_[found->second].function;
     const auto helper_index = helpers_.size();
     const auto name = std::string(is_clone ? "__rx_clone_helper_"
                                            : "__rx_eq_helper_") +
                       std::to_string(helper_index);
     const auto result_type = is_clone ? ir::Type::Void : ir::Type::I1;
     const auto function = module.add_function(
-        name, {result_type, {{ir::Type::Ptr}, {ir::Type::Ptr}}}, ir::Linkage::Internal);
-    helper_indices_.emplace(key, helper_index);
+        name, {result_type, {ir::Type::Ptr, ir::Type::Ptr}}, ir::Linkage::Internal);
     helpers_.push_back(Helper{kind, function, type});
     return function;
 }
@@ -42,7 +40,7 @@ void GenerationContext::emit_pending_helpers() {
                             type);
             builder.ret();
         } else {
-            const auto equal = emit_equality_into(
+            const auto equal = compare_stored_values(
                 ir_function.argument(0), ir_function.argument(1), type);
             builder.ret(equal);
         }

@@ -62,6 +62,9 @@ def check_p10_helpers(name, text, expected_per_operation, *, recursive=False):
     defined = {function for _, function, _ in definitions}
     if all_symbols != defined or len(definitions) != len(defined):
         raise RuntimeError(f"{name}: every helper must have exactly one internal definition with its ABI")
+    if any(re.search(r"@(?:memmove|memcpy|memcmp|bcmp)\b", body)
+           for _, _, body in definitions):
+        raise RuntimeError(f"{name}: clone and equality helpers must operate on values, not raw bytes")
 
     for operation, return_type in (("clone", "void"), ("eq", "i1")):
         functions = {}
@@ -1692,6 +1695,18 @@ def main():
         for name, contents, expected in (
             ("p73-copy-values", (p07 / "copy_values.rx").read_text(encoding="utf-8"),
              (p07 / "copy_values.out").read_bytes()),
+            ("aggregate-let-storage", """
+                fn main() {
+                    let values = [7; 150000];
+                    println_i32(values[0]);
+                    let mut original = [11, 12];
+                    let mut copied = original;
+                    original[0] = 90;
+                    copied[1] = 91;
+                    println_i32(copied[0]);
+                    println_i32(original[1]);
+                }
+             """, b"7\n11\n12\n"),
             ("p73-snapshot-order", """
                 #[derive(Clone, Copy)]
                 struct Pair { first: i32, second: i32 }
@@ -1749,6 +1764,25 @@ def main():
                     println_i32(ticket.code);
                 }
              """, b"41\n1\n42\n0\n44\n"),
+            ("p9-remove-nested-owned", """
+                fn main() {
+                    let mut rows = Vec::<Vec<i32>>::new();
+                    let mut first = Vec::<i32>::new();
+                    first.push(10);
+                    let mut second = Vec::<i32>::new();
+                    second.push(20);
+                    let mut third = Vec::<i32>::new();
+                    third.push(30);
+                    rows.push(first); rows.push(second); rows.push(third);
+                    let mut removed = rows.remove(0);
+                    rows[0][0] = 21;
+                    removed.push(11);
+                    println_i32(removed[0]); println_i32(removed[1]);
+                    println_i32(rows[0][0]); println_i32(rows[1][0]);
+                    let last = rows.remove(1);
+                    println_i32(last[0]); println_i32(rows.len() as i32);
+                }
+             """, b"10\n11\n21\n30\n30\n1\n"),
             ("p73-results", """
                 #[derive(Clone, Copy)]
                 struct Pair { first: i32, second: i32 }
@@ -1838,6 +1872,9 @@ def main():
             output = temp / f"{name}.ll"
             source.write_text(contents, encoding="utf-8")
             run([args.compiler, "--stage", "ir", str(source), "-o", str(output)])
+            if name == "aggregate-let-storage" and output.read_text(encoding="utf-8").count(
+                    "alloca [150000 x i32]") != 1:
+                raise RuntimeError(f"{name}: expected one stack slot for the large array")
             if name in ("p73-results", "p73-discarded-place", "p73-assignment-early-exit") and re.search(
                     r"\bcall\b[^\n]*\bi32 99\b", output.read_text(encoding="utf-8")):
                 raise RuntimeError(f"{name}: unreachable aggregate continuation was emitted")
@@ -2171,9 +2208,11 @@ def main():
         if not debug.stdout.strip() or debug.stdout.strip() in output.read_text(encoding="utf-8"):
             raise RuntimeError("parse tree output leaked into LLVM text")
 
-        # All are semantically valid. Reject unsupported lowering even in unused bodies.
+        # These pass semantic checking, but lowering does not support storing unit.
         for index, contents in enumerate((
             "fn main() { let x = { (); }; }",
+            "fn unused() { loop { let x = (); break; } } fn main() {}",
+            "fn unused(value: ()) {} fn main() {}",
         )):
             unsupported = temp / f"unsupported-{index}.rx"
             unsupported.write_text(contents, encoding="utf-8")

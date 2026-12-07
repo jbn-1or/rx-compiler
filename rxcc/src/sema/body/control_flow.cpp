@@ -97,20 +97,16 @@ ExpressionResult BodyChecker::check_if(const IfExpression &expression,
 ExpressionResult BodyChecker::check_while(const WhileExpression &expression) {
     if (!expression.condition || !expression.body)
         return ExpressionResult::error();
-    // while 在检查条件前就分配身份，映射供 break/continue 记录固定目标。
-    const LoopId loop_id{analyzer_.result_.loops.size()};
-    analyzer_.result_.loops.push_back({LoopFact::Kind::While});
-    analyzer_.result_.while_expressions.insert_or_assign(&expression, loop_id);
     // 条件里的跳转只能看到屏障帧：即使外层是 loop 也不能从条件跳出去。
     loop_frames_.push_back(
-        {LoopFrame::Kind::WhileConditionBarrier, std::nullopt, std::nullopt, {}});
+        {LoopFrame::Kind::WhileConditionBarrier, std::nullopt, {}});
     const auto condition =
         check_bool_condition(*expression.condition, expression.condition->span);
     loop_frames_.pop_back();
 
     // 循环体单独压入 while 帧，break/continue 才允许绑到本循环。
     loop_frames_.push_back(
-        {LoopFrame::Kind::While, loop_id, std::nullopt, {}});
+        {LoopFrame::Kind::While, std::nullopt, {}});
     // 先完整检查块，只有正常完成时才要求 unit，不对发散块的尾值强制转换。
     const auto body = check_expression(*expression.body, nullptr);
     loop_frames_.pop_back();
@@ -129,12 +125,9 @@ ExpressionResult BodyChecker::check_loop(const LoopExpression &expression,
                                          const SemanticType *expected) {
     if (!expression.body)
         return ExpressionResult::error();
-    // loop 同样先分配身份，再压入帧；帧记录外层期望并收集 break 值。
-    const LoopId loop_id{analyzer_.result_.loops.size()};
-    analyzer_.result_.loops.push_back({LoopFact::Kind::Loop});
-    analyzer_.result_.loop_expressions.insert_or_assign(&expression, loop_id);
+    // 压入帧，记录外层期望并收集 break 值。
     const auto target = expected ? std::optional(*expected) : std::nullopt;
-    loop_frames_.push_back({LoopFrame::Kind::Loop, loop_id, target, {}});
+    loop_frames_.push_back({LoopFrame::Kind::Loop, target, {}});
     const auto body = check_expression(*expression.body, nullptr);
     // 检查期间可能压入嵌套循环导致扩容，先整体取走帧再出栈。
     LoopFrame frame = std::move(loop_frames_.back());
@@ -197,16 +190,11 @@ ExpressionResult BodyChecker::check_break(const BreakExpression &expression) {
             check_expression(*expression.value, nullptr);
         return ExpressionResult::value(SemanticType::never());
     }
-    // 目标帧在子表达式检查期间可能因 vector 扩容失效，先复制固定身份。
-    const auto loop_id = loop_frames_[target.index].id;
     if (loop_frames_[target.index].kind == LoopFrame::Kind::While) {
         // while 循环不产生值，只接受裸 break；带值时操作数仅做错误恢复。
         if (expression.value) {
             diagnostics_.error(expression.span, "while loops only allow bare break");
             check_expression(*expression.value, nullptr);
-        } else if (loop_id) {
-            analyzer_.result_.break_targets.insert_or_assign(&expression,
-                                                              *loop_id);
         }
         return ExpressionResult::value(SemanticType::never());
     }
@@ -224,8 +212,6 @@ ExpressionResult BodyChecker::check_break(const BreakExpression &expression) {
         result = ExpressionResult::error();
     // 记录本次 break 的值，等 loop 退出时统一定型或补记 LUB 转换。
     loop_frames_[target.index].break_values.push_back({&expression, result});
-    if (loop_id)
-        analyzer_.result_.break_targets.insert_or_assign(&expression, *loop_id);
     return ExpressionResult::value(SemanticType::never());
 }
 
@@ -238,10 +224,6 @@ ExpressionResult BodyChecker::check_continue(const ContinueExpression &expressio
             target.status == JumpTargetStatus::BlockedByBarrier
                 ? "continue cannot target a loop from a while condition"
                 : "continue outside a loop");
-    } else if (loop_frames_[target.index].id) {
-        // 合法 continue 固定绑定到最近的循环，供 IR 生成直接使用。
-        analyzer_.result_.continue_targets.insert_or_assign(
-            &expression, *loop_frames_[target.index].id);
     }
     // 即使目标非法也返回 !，避免错误恢复时再产生级联类型错误。
     return ExpressionResult::value(SemanticType::never());

@@ -45,7 +45,7 @@
 | P7-09 | 已接入：runner `p72-places` 覆盖嵌套投影/借用/自动解引用和 base/index 标记；model `check_aggregate_gep` 检查显式类型及动态索引 | GEP 模型自检与源码外部验证是不同证据 |
 | P7-10 | 已接入：runner `p72-array-lub` 覆盖 &mut/& 顺序交换、引用链和显式期望数组 | 不由单个 `repeat_coercion.rx` 推断整个 LUB 矩阵 |
 | P7-11 | 已接入：runner `p73-copy-values` 覆盖独立副本、整体及自赋值，`p73-snapshot-order` 补重叠来源的时机 | 不要求填充字节保持原值 |
-| P7-12 | 已接入：entry `check_shallow_reference_copy` 检查复制只读 ptr、不读 pointee；runner `p73-reference-fields-and-move` | 无额外矩阵缺口记录 |
+| P7-12 | 已接入：entry `check_shallow_reference_copy` 检查复制引用字段时不读取其目标；runner `p73-reference-fields-and-move` | 聚合可整体搬运，不要求逐字段读取 |
 | P7-13 | 部分：runner `p73-snapshot-order`、`p73-assignment-early-exit` 覆盖 RHS 快照先于 LHS 副作用及提前退出 | 拥有字段 move 不 clone 的对应赋值/结果槽结构矩阵未补齐，不以普通 Ticket 移动替代 |
 | P7-14 | 已接入：runner `p74-aggregate-calls` 检查 mut 数组/结构体参数独立；`p74-recursive-results` 补嵌套聚合返回；entry `check_aggregate_call_abi` 检查结果槽写满再返回 | 原 manifest 种子本身不包含嵌套返回，需引用额外回归 |
 | P7-15 | 已接入：runner `p74-temporary-array`、`p74-temporary-slots` 检查构造次数、不同临时及后续写入 | 无额外矩阵缺口记录 |

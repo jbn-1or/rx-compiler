@@ -20,19 +20,14 @@ public:
                                 std::vector<Operand> arguments = {});
     // 在当前函数入口分配固定存储，不改变当前插入点。
     Operand entry_alloca(StorageType storage_type, uint32_t alignment);
-    // 从基址按存储类型和下标计算字段/数组地址，结果为 ptr，不附加 inbounds。
+    // 从基址投影一个字段或元素，结果为 ptr，不附加 inbounds。
     Operand get_element_ptr(StorageType source_type, Operand base,
-                            std::vector<Operand> indices);
+                            Operand member_index);
     // 从地址读取指定存储类型的值，并为结果分配值 ID；保存引用的 ptr slot
     // 读取后仍是地址，不会自动读取目标内容。
     Operand load(Type storage_type, Operand address, uint32_t alignment);
-    // 把指定类型的值写入地址；store 有副作用，但不产生结果。
-    void store(Type storage_type, Operand value, Operand address,
-               uint32_t alignment);
-    // 省略显式存储类型，直接使用待写入值的类型。
-    void store(Operand value, Operand address, uint32_t alignment) {
-        store(value.type, value, address, alignment);
-    }
+    // 按待写入值的类型写入地址，不产生结果。
+    void store(Operand value, Operand address, uint32_t alignment);
     // 添加二元运算；两侧类型必须相同，结果类型也与操作数相同。
     Operand binary(BinaryOp operation, Operand left, Operand right);
     // 添加比较指令；两侧类型必须相同，结果类型固定为 i1。
@@ -47,13 +42,15 @@ public:
     void branch(BlockId target);
     // 添加条件跳转；条件必须是 i1，两个目标都在当前函数且不能是入口块，
     // 发出后关闭当前插入点。
-    void cond_branch(Operand condition, BlockId when_true, BlockId when_false);
+    void conditional_branch(Operand condition, BlockId when_true, BlockId when_false);
 
 private:
     // 返回当前块所属的函数；没有选中块或块已经结束时抛出 logic_error。
     Function &open_function() const;
-    // 添加普通指令；有数据结果时分配值 ID，无结果时返回空操作数。
-    Operand append(Function &function, Type type, Operation operation);
+    // 添加有结果的普通指令并分配值 ID。
+    Operand append_value(Function &function, Type result_type, Operation operation);
+    // 添加不产生结果的普通指令。
+    void append_void(Function &function, Operation operation);
     // 检查跳转目标是否属于当前函数、存在且不是入口块。
     void require_target(const Function &function, BlockId target) const;
     // 设置当前块的终结指令，并取消选中的基本块。

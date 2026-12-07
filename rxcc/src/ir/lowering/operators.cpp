@@ -22,40 +22,40 @@ GenerationContext::finish_scalar_operand(ir::Operand value,
 }
 
 // 先求值左操作数，再求值右操作数；引用目标要等两侧都求值后才读取。
-std::optional<EmitResult>
+EmitResult
 GenerationContext::emit_binary(const BinaryExpression &expression,
-                               LocalPlaces &locals, ResultUse use) {
+                               ResultUse use) {
     // 短路运算不能先求值两侧，必须在控制流中按左侧结果选择是否执行右侧。
     if (expression.operation == BinaryOperator::LogicalAnd ||
         expression.operation == BinaryOperator::LogicalOr)
-        return emit_logical(expression, locals, use);
+        return emit_logical(expression, use);
     if (expression.operation == BinaryOperator::Equal ||
         expression.operation == BinaryOperator::NotEqual) {
         // 比较本身没有副作用；丢弃结果时仍需依次执行两侧表达式。
         if (use == ResultUse::Discard) {
-            auto left = emit_discarded_expression(*expression.left, locals);
-            if (!left || path_ended(*left))
+            auto left = emit_discarded_expression(*expression.left);
+            if (path_ended(left))
                 return left;
-            return emit_discarded_expression(*expression.right, locals);
+            return emit_discarded_expression(*expression.right);
         }
-        return emit_equality(expression, locals);
+        return emit_equality(expression);
     }
     const auto &left_type =
         semantics.expressions.at(expression.left.get()).type;
     const auto &right_type =
         semantics.expressions.at(expression.right.get()).type;
     // 非短路运算先完成两侧求值，引用操作数在这里只得到指针。
-    auto left = emit_value(*expression.left, locals);
-    if (!left || path_ended(*left))
+    auto left = emit_value(*expression.left);
+    if (path_ended(left))
         return left;
-    auto right = emit_value(*expression.right, locals);
-    if (!right || path_ended(*right))
+    auto right = emit_value(*expression.right);
+    if (path_ended(right))
         return right;
 
     const auto left_scalar =
-        finish_scalar_operand(std::get<ir::Operand>(*left), left_type);
+        finish_scalar_operand(std::get<ir::Operand>(left), left_type);
     const auto right_scalar =
-        finish_scalar_operand(std::get<ir::Operand>(*right), right_type);
+        finish_scalar_operand(std::get<ir::Operand>(right), right_type);
     const SemanticType *operand_type = &left_type;
     while (is_reference(*operand_type))
         operand_type = operand_type->inner.get();
@@ -138,21 +138,20 @@ ir::Operand GenerationContext::emit_binary_operation(
 }
 
 // 生成借用、取负和取反；显式解引用由表达式分派按 place 读取。
-std::optional<EmitResult>
-GenerationContext::emit_unary(const UnaryExpression &expression,
-                              LocalPlaces &locals) {
+EmitResult
+GenerationContext::emit_unary(const UnaryExpression &expression) {
     // 借用必须先决定取 place 地址还是物化值，不能先把操作数读成值。
     if (expression.operation == UnaryOperator::Borrow ||
         expression.operation == UnaryOperator::MutableBorrow)
-        return emit_borrow(expression, locals);
+        return emit_borrow(expression);
     // 一元运算只有一个操作数：先求值它，再读取共享引用的目标。
     const auto &operand_type =
         semantics.expressions.at(expression.operand.get()).type;
-    auto operand = emit_value(*expression.operand, locals);
-    if (!operand || path_ended(*operand))
+    auto operand = emit_value(*expression.operand);
+    if (path_ended(operand))
         return operand;
     const auto value = finish_scalar_operand(
-        std::get<ir::Operand>(*operand), operand_type);
+        std::get<ir::Operand>(operand), operand_type);
     // 语义阶段已保证取负结果为整数；按 32 位回绕用 0 减操作数，不附加不溢出承诺。
     if (expression.operation == UnaryOperator::Negative)
         return EmitResult{
@@ -166,13 +165,12 @@ GenerationContext::emit_unary(const UnaryExpression &expression,
 }
 
 // 生成 as 转换：整数之间只换源类型，bool 到整数先零扩展成 i32。
-std::optional<EmitResult>
-GenerationContext::emit_cast(const CastExpression &expression,
-                             LocalPlaces &locals) {
-    auto operand = emit_value(*expression.operand, locals);
-    if (!operand || path_ended(*operand))
+EmitResult
+GenerationContext::emit_cast(const CastExpression &expression) {
+    auto operand = emit_value(*expression.operand);
+    if (path_ended(operand))
         return operand;
-    const auto value = std::get<ir::Operand>(*operand);
+    const auto value = std::get<ir::Operand>(operand);
     // 语义阶段只允许整数到整数和 bool 到整数；整数 cast 保留 i32 位模式，
     // 因此不生成指令。目标源类型已记录在 cast 表达式的语义结果中，
     // 后续运算会按该类型选择有符号或无符号指令。

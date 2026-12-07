@@ -196,9 +196,7 @@ Function::Function(IRFunctionId function_id, std::string name,
                    FunctionABI function_abi, Linkage linkage)
     : id(function_id), name(std::move(name)), linkage(linkage),
       abi(std::move(function_abi)) {
-    value_types.reserve(abi.parameters.size());
-    for (const auto &parameter : abi.parameters)
-        value_types.push_back(parameter.type);
+    value_types = abi.parameters;
 }
 
 // 为指令结果分配值 ID，并把类型添加到当前函数的值类型表。
@@ -212,8 +210,14 @@ Operand Function::new_value(Type type) {
 // 添加一个没有指令的基本块，用所属函数 ID 和添加前的块数量组成块 ID。
 BlockId Function::add_block() {
     const BlockId result{id, blocks.size()};
-    blocks.push_back({result, {}, std::nullopt});
+    blocks.push_back({{}, std::nullopt});
     return result;
+}
+
+// 入口块只能从函数调用进入，普通跳转必须指向当前函数内的其他块。
+bool valid_jump_target(const Function &function, BlockId target) {
+    return target.function == function.id && target.index != 0 &&
+           target.index < function.blocks.size();
 }
 
 // 按 ID 返回可修改的基本块；不属于本函数或下标越界时抛出异常。
@@ -277,37 +281,18 @@ bool valid_symbol_name(const std::string &name) {
            std::all_of(name.begin(), name.end(), is_symbol_character);
 }
 
-// 检查 ABI 的形参表、按值聚合标记和隐藏结果指针位置是否自洽。
+// 检查形参类型和隐藏结果指针是否与返回方式一致。
 bool valid_function_abi(const FunctionABI &abi) {
     if (!is_known_type(abi.result))
         return false;
-    for (const auto &parameter : abi.parameters) {
-        if (parameter.type == Type::Void || !is_known_type(parameter.type))
+    for (const auto parameter : abi.parameters)
+        if (parameter == Type::Void || !is_known_type(parameter))
             return false;
-        // 只有按值传递的聚合需要快照，IR 参数必须是指向该快照的 ptr。
-        if (!parameter.by_value_storage)
-            continue;
-        if (parameter.type != Type::Ptr || !is_aggregate_storage(*parameter.by_value_storage))
-            return false;
-    }
-    if (abi.result_storage) {
-        // 返回存储必须是聚合，不能是无数据类型或标量。
-        if (!is_aggregate_storage(*abi.result_storage))
-            return false;
-        // 结果写入调用者提供的存储，IR 函数本身不直接返回数据。
-        if (abi.result != Type::Void)
-            return false;
-        // 先确认有首参数，再检查它是否是隐藏结果指针。
-        if (abi.parameters.empty())
-            return false;
-        const auto &result_pointer = abi.parameters.front();
-        if (result_pointer.type != Type::Ptr)
-            return false;
-        // 隐藏结果指针直接传地址，不能再标记为按值聚合参数。
-        if (result_pointer.by_value_storage)
-            return false;
-    }
-    return true;
+    if (!abi.result_storage)
+        return true;
+    // 聚合结果通过首个 ptr 交付；函数本身返回 void。
+    return is_aggregate_storage(*abi.result_storage) && abi.result == Type::Void &&
+           !abi.parameters.empty() && abi.parameters.front() == Type::Ptr;
 }
 
 // 名称和 ABI 均有效时才登记函数，并按其签名分配参数 ID。
@@ -347,71 +332,39 @@ bool Module::contains(IRFunctionId function_id) const {
            function_id.index < functions_.size() &&
            functions_[function_id.index]->id == function_id;
 }
-// 按存储类型逐层检查 GEP 下标：第一个下标是基址偏移，
-// 后续下标分别选择字段或数组元素；字段/Vec 字段必须是非负常量且在范围内。
-bool valid_gep_indices(const Module &module, const StorageType &source_type,
-                       const std::vector<Operand> &indices) {
-    if (indices.size() < 2 || indices.front().type != Type::I32)
+// 投影一次字段或元素；不检查动态数组下标是否越界。
+bool valid_member_index(const Module &module, const StorageType &source_type,
+                        const Operand &member_index) {
+    if (member_index.type != Type::I32)
         return false;
-    const StorageType *current = &source_type;
-    // 第一个下标只沿基址移动，不改变被投影的对象类型。
-    for (std::size_t position = 1; position < indices.size(); ++position) {
-        const auto &index = indices[position];
-        if (index.type != Type::I32)
-            return false;
-        switch (current->kind) {
-            case StorageType::Kind::Struct: {
-                const auto *bits = index.constant_bits();
-                if (!bits || current->struct_index >= module.named_types().size())
-                    return false;
-                const auto &named = module.named_type(current->struct_index);
-                if (!named.defined || *bits >= named.fields.size())
-                    return false;
-                current = &named.fields[*bits];
-                break;
-            }
-            case StorageType::Kind::Array:
-                if (!current->element)
-                    return false;
-                current = current->element.get();
-                break;
-            case StorageType::Kind::Vec: {
-                const auto *bits = index.constant_bits();
-                // Vec 的三个字段都是标量，选中后不能再投影。
-                return bits && *bits < 3 && position + 1 == indices.size();
-            }
-            case StorageType::Kind::Unit:
-            case StorageType::Kind::Scalar:
-            default:
+    const auto *field_number = member_index.constant_bits();
+    switch (source_type.kind) {
+        case StorageType::Kind::Struct: {
+            if (!field_number || source_type.struct_index >= module.named_types().size())
                 return false;
+            const auto &structure = module.named_type(source_type.struct_index);
+            return *field_number < structure.fields.size();
         }
+        case StorageType::Kind::Array:
+            return source_type.element != nullptr;
+        case StorageType::Kind::Vec:
+            return field_number && *field_number < 3;
+        case StorageType::Kind::Unit:
+        case StorageType::Kind::Scalar:
+            return false;
     }
-    return true;
+    return false;
 }
 
 // 登记一个命名结构体类型；名称必须可以直接写入 LLVM 文本且不能重复。
-std::size_t Module::add_named_type(std::string type_name) {
+std::size_t Module::add_named_type(std::string type_name, std::vector<StorageType> fields) {
     if (!valid_symbol_name(type_name))
         throw std::logic_error("IR 类型名称非法");
     for (const auto &existing : named_types_)
         if (existing.name == type_name)
             throw std::logic_error("IR 类型名称重复");
-    NamedType type;
-    type.name = std::move(type_name);
-    named_types_.push_back(std::move(type));
+    named_types_.push_back({std::move(type_name), std::move(fields)});
     return named_types_.size() - 1;
-}
-
-// 为一个已登记类型补齐字段；每个类型只能定义一次。
-void Module::define_named_type(std::size_t index,
-                               std::vector<StorageType> fields) {
-    if (index >= named_types_.size())
-        throw std::logic_error("IR 类型下标无效");
-    auto &type = named_types_[index];
-    if (type.defined)
-        throw std::logic_error("IR 类型字段重复定义");
-    type.fields = std::move(fields);
-    type.defined = true;
 }
 
 // 按类型表下标读取命名结构体；越界时抛出 logic_error。

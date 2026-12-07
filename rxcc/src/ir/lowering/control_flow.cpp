@@ -3,30 +3,27 @@
 #include "ast/ast.hpp"
 #include "ir/builder.hpp"
 #include <optional>
-#include <stdexcept>
 #include <variant>
 
 namespace rx {
 
 // 条件只求值一次，只有正常完成的分支才能进入汇合块。
 // 调用方需要数据时，正常分支先按 sema 的计划转换，再写入共同的结果 slot。
-std::optional<EmitResult>
-GenerationContext::emit_if(const IfExpression &expression, LocalPlaces &locals,
+EmitResult
+GenerationContext::emit_if(const IfExpression &expression,
                            ResultUse use) {
     const auto &record = semantics.expressions.at(&expression);
     const auto &result_type = record.type;
     const bool needs_value = use == ResultUse::Value &&
                              !record.diverges && !result_type.is_unit();
-    if (needs_value && !is_storable_value(result_type)) {
-        diagnostics << "IR 生成尚未支持 if 结果类型 " << result_type.toString() << '\n';
-        return std::nullopt;
-    }
+    if (needs_value && !is_storable_value(result_type))
+        throw UnsupportedLowering("if 结果类型 " + result_type.toString());
     // 条件在当前块求值一次；条件自身提前 return 时，整个 if 不再发射。
-    auto condition_result = emit_value(*expression.condition, locals);
-    if (!condition_result || path_ended(*condition_result))
+    auto condition_result = emit_value(*expression.condition);
+    if (path_ended(condition_result))
         return condition_result;
     // 语义检查保证 if 条件是 bool，这里直接取它对应的 i1 计算值。
-    const auto condition = std::get<ir::Operand>(*condition_result);
+    const auto condition = std::get<ir::Operand>(condition_result);
 
     // 条件可能包含嵌套控制流，插入点在求值后以 builder 记录的当前块为准。
     const auto insertion = builder.insert_point();
@@ -43,43 +40,31 @@ GenerationContext::emit_if(const IfExpression &expression, LocalPlaces &locals,
     std::optional<ir::BlockId> merge_block;
     if (!expression.else_)
         merge_block = false_block;
-    builder.cond_branch(condition, then_block, false_block);
+    builder.conditional_branch(condition, then_block, false_block);
 
-    // 先生成 then；只有正常完成时才保存结果并连到汇合块。
-    builder.set_insert_point(then_block);
-    auto then_result = result_slot
-        ? emit_prepared_value(*expression.then, locals, {&expression, UseKind::IfBranch, 0})
-        : emit_discarded_expression(*expression.then, locals);
-    if (!then_result)
-        return std::nullopt;
-    if (!path_ended(*then_result)) {
+    // 只有正常结束的分支写结果并连到汇合块。
+    const auto emit_branch = [&](ir::BlockId block, const Expression &branch,
+                                 std::size_t index) {
+        builder.set_insert_point(block);
+        auto result = result_slot
+            ? emit_prepared_value(branch, {&expression, UseKind::IfBranch, index})
+            : emit_discarded_expression(branch);
+        if (path_ended(result))
+            return;
         if (result_slot)
-            store_prepared_value(*result_slot, *then_result, result_type);
+            store_prepared_value(*result_slot, result, result_type);
         if (!merge_block)
             merge_block = function.add_block();
         builder.branch(*merge_block);
-    }
+    };
+    emit_branch(then_block, *expression.then, 0);
+    // 无 else 时 false 边已经直接进入汇合块。
+    if (expression.else_)
+        emit_branch(false_block, *expression.else_, 1);
 
-    // 有 else 才生成 false 分支；无 else 时 false 边已经直接进入汇合块。
-    if (expression.else_) {
-        builder.set_insert_point(false_block);
-        auto else_result = result_slot
-            ? emit_prepared_value(*expression.else_, locals, {&expression, UseKind::IfBranch, 1})
-            : emit_discarded_expression(*expression.else_, locals);
-        if (!else_result)
-            return std::nullopt;
-        if (!path_ended(*else_result)) {
-            if (result_slot)
-                store_prepared_value(*result_slot, *else_result, result_type);
-            if (!merge_block)
-                merge_block = function.add_block();
-            builder.branch(*merge_block);
-        }
-    }
-
-    // 两支都提前结束时没有结果路径，外层不能继续读取 slot。
+    // 有 else 且两支都结束时没有汇合边，外层不能继续读取 slot。
     if (!merge_block)
-        return EmitResult{NoContinuation{}};
+        return PathEnded{};
     builder.set_insert_point(*merge_block);
     if (result_slot)
         return read_stored_value(*result_slot, result_type);
@@ -88,17 +73,17 @@ GenerationContext::emit_if(const IfExpression &expression, LocalPlaces &locals,
 
 // 生成短路逻辑：先求左侧，再由左侧决定是否进入右侧。
 // && 的 false 边、|| 的 true 边直接写短路结果；右侧只在需要时求值。
-std::optional<EmitResult>
+EmitResult
 GenerationContext::emit_logical(const BinaryExpression &expression,
-                                LocalPlaces &locals, ResultUse use) {
+                                ResultUse use) {
     const bool is_and =
         expression.operation == BinaryOperator::LogicalAnd;
 
     // 左侧总是先求值；左侧提前 return 时，右侧和外层都不能继续发射。
-    auto left_result = emit_value(*expression.left, locals);
-    if (!left_result || path_ended(*left_result))
+    auto left_result = emit_value(*expression.left);
+    if (path_ended(left_result))
         return left_result;
-    const auto left_value = std::get<ir::Operand>(*left_result);
+    const auto left_value = std::get<ir::Operand>(left_result);
 
     // 条件可能包含嵌套控制流，插入点在求值后以 builder 记录的当前块为准。
     const auto insertion = builder.insert_point();
@@ -109,13 +94,13 @@ GenerationContext::emit_logical(const BinaryExpression &expression,
     if (use == ResultUse::Value)
         result_slot = allocate_slot(ir::Type::I1);
     const auto short_block = function.add_block();
-    const auto rhs_block = function.add_block();
+    const auto right_block = function.add_block();
     const auto merge_block = result_slot ? function.add_block() : short_block;
     // && 在左侧为 true 时才走右侧；|| 在左侧为 false 时才走右侧。
     if (is_and)
-        builder.cond_branch(left_value, rhs_block, short_block);
+        builder.conditional_branch(left_value, right_block, short_block);
     else
-        builder.cond_branch(left_value, short_block, rhs_block);
+        builder.conditional_branch(left_value, short_block, right_block);
 
     // 短路分支直接给出结果：&& 给出 false，|| 给出 true。
     // 结果 slot 是 i8，已知的 0/1 可以直接按 i8 常量写入，无需先 zext。
@@ -126,13 +111,11 @@ GenerationContext::emit_logical(const BinaryExpression &expression,
     }
 
     // 右侧路径只在运行时需要时执行；右侧提前结束时没有正常结果边。
-    builder.set_insert_point(rhs_block);
-    auto right_result = emit_expression(*expression.right, locals, use);
-    if (!right_result)
-        return std::nullopt;
-    if (!path_ended(*right_result)) {
+    builder.set_insert_point(right_block);
+    auto right_result = emit_expression(*expression.right, use);
+    if (!path_ended(right_result)) {
         if (result_slot)
-            store_value(std::get<ir::Operand>(*right_result), *result_slot);
+            store_value(std::get<ir::Operand>(right_result), *result_slot);
         builder.branch(merge_block);
     }
 
@@ -144,9 +127,8 @@ GenerationContext::emit_logical(const BinaryExpression &expression,
 
 // 生成 while：当前块先跳到 cond，cond 每轮重新求值并选择 body 或 exit；
 // body 正常完成时跳回 cond，提前 return 的分支不再加回边。
-std::optional<EmitResult>
-GenerationContext::emit_while(const WhileExpression &expression,
-                              LocalPlaces &locals) {
+EmitResult
+GenerationContext::emit_while(const WhileExpression &expression) {
     const auto insertion = builder.insert_point();
     auto &function = module.function(insertion->function);
 
@@ -155,28 +137,24 @@ GenerationContext::emit_while(const WhileExpression &expression,
     builder.branch(condition_block);
 
     builder.set_insert_point(condition_block);
-    auto condition_result = emit_value(*expression.condition, locals);
+    auto condition_result = emit_value(*expression.condition);
     // 条件自身提前 return 时，循环没有正常进入 body 或 exit 的路径。
-    if (!condition_result || path_ended(*condition_result))
+    if (path_ended(condition_result))
         return condition_result;
-    const auto condition = std::get<ir::Operand>(*condition_result);
+    const auto condition = std::get<ir::Operand>(condition_result);
 
     // 条件正常完成后才需要 body 和 exit；body 回跳 cond，条件 false 进入 exit。
     const auto body_block = function.add_block();
     const auto exit_block = function.add_block();
-    builder.cond_branch(condition, body_block, exit_block);
+    builder.conditional_branch(condition, body_block, exit_block);
 
-    // while 的 continue 回到条件块，break 跳到 exit；跳转目标由 sema 的 LoopId 固定。
-    loop_frames_.push_back(
-        {semantics.while_expressions.at(&expression), condition_block,
-         exit_block, std::nullopt});
+    // while 的 continue 回到条件块，break 跳到 exit。
+    loop_frames_.push_back({condition_block, exit_block, std::nullopt});
     // 循环体按 unit 生成；正常结束后回到条件块重新判断。
     builder.set_insert_point(body_block);
-    auto body_result = emit_discarded_expression(*expression.body, locals);
+    auto body_result = emit_discarded_expression(*expression.body);
     loop_frames_.pop_back();
-    if (!body_result)
-        return std::nullopt;
-    if (!path_ended(*body_result))
+    if (!path_ended(body_result))
         builder.branch(condition_block);
 
     // 条件 false 的正常出口继续执行 while 之后的语句。
@@ -187,18 +165,16 @@ GenerationContext::emit_while(const WhileExpression &expression,
 // 生成 loop：body 正常完成时跳回自己继续下一轮。
 // 有数据结果时在入口分配 result slot，break 写入后跳 exit，exit 再读回结果。
 // exit 块只在首次遇到正常 break 时创建；完全没有正常 break 时循环不会退出。
-std::optional<EmitResult>
+EmitResult
 GenerationContext::emit_loop(const LoopExpression &expression,
-                             LocalPlaces &locals, ResultUse use) {
+                             ResultUse use) {
     const auto &record = semantics.expressions.at(&expression);
     const auto &result_type = record.type;
     // 只有调用方要消费 break 的值时才分配结果槽。
     std::optional<Place> result;
     if (use == ResultUse::Value && !record.diverges && !result_type.is_unit()) {
-        if (!is_storable_value(result_type)) {
-            diagnostics << "IR 生成尚未支持 loop 结果类型 " << result_type.toString() << '\n';
-            return std::nullopt;
-        }
+        if (!is_storable_value(result_type))
+            throw UnsupportedLowering("loop 结果类型 " + result_type.toString());
         result = Place{allocate_storage_slot(ir::storage_type_of(result_type)), &result_type};
     }
 
@@ -210,21 +186,17 @@ GenerationContext::emit_loop(const LoopExpression &expression,
     builder.branch(body_block);
     builder.set_insert_point(body_block);
     // loop 的 continue 回到 body；break 的 exit 由第一次正常 break 懒创建。
-    loop_frames_.push_back(
-        {semantics.loop_expressions.at(&expression), body_block, std::nullopt,
-         result});
-    auto body_result = emit_discarded_expression(*expression.body, locals);
+    loop_frames_.push_back({body_block, std::nullopt, result});
+    auto body_result = emit_discarded_expression(*expression.body);
     // break 可能已在生成循环体时创建出口。
     const auto exit = loop_frames_.back().break_target;
     loop_frames_.pop_back();
-    if (!body_result)
-        return std::nullopt;
     // 正常走到循环体末尾时继续下一轮；return/break/continue 已经结束本路径。
-    if (!path_ended(*body_result))
+    if (!path_ended(body_result))
         builder.branch(body_block);
     // 没有正常 break 的 loop 没有出口，外层后续代码不可达。
     if (!exit)
-        return EmitResult{NoContinuation{}};
+        return PathEnded{};
     builder.set_insert_point(*exit);
     // 退出边都已经写入结果后，exit 才读取共同 slot 得到 loop 的值。
     if (result)
@@ -232,29 +204,19 @@ GenerationContext::emit_loop(const LoopExpression &expression,
     return EmitResult{UnitResult{}};
 }
 
-// 无标签的跳转只可能命中栈顶；用 sema 的目标验证 IR 循环帧同步。
-GenerationContext::LoopFrame &GenerationContext::active_loop(LoopId target) {
-    auto &frame = loop_frames_.back();
-    if (frame.id != target)
-        throw std::logic_error("循环帧与语义跳转目标不一致");
-    return frame;
-}
-
 // 生成 break：先按 sema 记录求值并转换结果，写 loop result slot 后跳到退出块。
-std::optional<EmitResult>
-GenerationContext::emit_break(const BreakExpression &expression,
-                              LocalPlaces &locals) {
-    const auto loop_id = semantics.break_targets.at(&expression);
+EmitResult
+GenerationContext::emit_break(const BreakExpression &expression) {
     // 不持有帧引用跨越子表达式：嵌套循环可能让帧栈扩容。
-    const auto result = active_loop(loop_id).result;
+    const auto result = loop_frames_.back().result;
     if (expression.value) {
         auto prepared = result
-            ? emit_prepared_value(*expression.value, locals, {&expression, UseKind::BreakValue, 0})
-            : emit_discarded_expression(*expression.value, locals);
-        if (!prepared || path_ended(*prepared))
+            ? emit_prepared_value(*expression.value, {&expression, UseKind::BreakValue, 0})
+            : emit_discarded_expression(*expression.value);
+        if (path_ended(prepared))
             return prepared;
         if (result)
-            store_prepared_value(result->address, *prepared, *result->type);
+            store_prepared_value(result->address, prepared, *result->type);
     }
 
     // 子表达式的嵌套帧已弹出，首次正常 break 才创建出口。
@@ -262,13 +224,43 @@ GenerationContext::emit_break(const BreakExpression &expression,
     if (!frame.break_target)
         frame.break_target = module.function(builder.insert_point()->function).add_block();
     builder.branch(*frame.break_target);
-    return EmitResult{NoContinuation{}};
+    return PathEnded{};
 }
 
 // 生成 continue：while 回条件块，loop 回循环体块。
-EmitResult GenerationContext::emit_continue(const ContinueExpression &expression) {
-    builder.branch(active_loop(semantics.continue_targets.at(&expression)).continue_target);
-    return EmitResult{NoContinuation{}};
+EmitResult GenerationContext::emit_continue() {
+    builder.branch(loop_frames_.back().continue_target);
+    return PathEnded{};
+}
+
+// 生成计数循环的初始化和条件判断，调用方接着在循环体中生成操作。
+GenerationContext::RuntimeLoop GenerationContext::begin_runtime_loop(ir::Operand count) {
+    auto &function = module.function(builder.insert_point()->function);
+    const auto zero = ir::Operand::constant(ir::Type::I32, 0);
+    const auto index_slot = allocate_slot(ir::Type::I32);
+    builder.store(zero, index_slot, 4);
+
+    const auto condition_block = function.add_block();
+    const auto body_block = function.add_block();
+    const auto exit_block = function.add_block();
+    builder.branch(condition_block);
+
+    builder.set_insert_point(condition_block);
+    const auto index = load_value(index_slot, ir::Type::I32);
+    const auto has_next = builder.compare(ir::Comparison::UnsignedLessThan, index, count);
+    builder.conditional_branch(has_next, body_block, exit_block);
+
+    builder.set_insert_point(body_block);
+    return {index, index_slot, condition_block, exit_block};
+}
+
+// 循环体已经生成完毕；递增下标并回到条件判断，随后继续生成出口代码。
+void GenerationContext::end_runtime_loop(const RuntimeLoop &loop) {
+    const auto one = ir::Operand::constant(ir::Type::I32, 1);
+    const auto next = builder.binary(ir::BinaryOp::Add, loop.index, one);
+    builder.store(next, loop.index_slot, 4);
+    builder.branch(loop.condition_block);
+    builder.set_insert_point(loop.exit_block);
 }
 
 } // namespace rx

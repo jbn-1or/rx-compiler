@@ -7,7 +7,6 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
-#include <vector>
 
 namespace rx {
 struct SemanticType;
@@ -16,12 +15,10 @@ namespace ir {
 class Module;
 enum class Type;
 
-// 一个类型在目标上的大小、对齐和结构体字段偏移。
-// field_offsets 只对结构体（包括 Vec 头）有意义，按字段声明顺序保存字节偏移。
+// 一个类型在目标上的大小和对齐。
 struct Layout {
     uint32_t size = 0; // 目标上的存储大小（字节）。
-    uint32_t align = 1; // 目标上的对齐要求（字节），必须是 2 的幂。
-    std::vector<uint32_t> field_offsets; // 结构体字段偏移；其他类型为空。
+    uint32_t alignment = 1; // 目标上的对齐要求（字节），必须是 2 的幂。
 
     bool operator==(const Layout &) const = default;
 };

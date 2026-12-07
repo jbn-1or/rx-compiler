@@ -60,25 +60,13 @@ const rx::Expression &statement_expression(const rx::BlockExpression &block,
     return *checked_ast<rx::ExpressionStatement>(block.statements.at(index)).expression;
 }
 
-// 核对固定使用位置保存的转换路径，同时确认原表达式仍保留转换前的类型。
-void check_coercion_plan(const rx::SemanticResult &result, rx::UseSite site,
+// 核对读取次数以及转换前的表达式类型。
+void check_pointer_loads(const rx::SemanticResult &result, rx::UseSite site,
                          const rx::Expression &expression,
-                         const rx::SemanticType &source,
-                         const rx::SemanticType &target,
-                         std::initializer_list<rx::CoercionStepKind> steps,
-                         bool reborrow = false) {
-    const auto &plan = result.coercion_plans.at(site);
-    check(plan.source_type.same_type(source) && plan.target_type.same_type(target) &&
+                         const rx::SemanticType &source, std::size_t count) {
+    check(result.pointer_load_counts.at(site) == count &&
               result.expressions.at(&expression).type.same_type(source),
-          "coercion plans must retain source/target types without rewriting expressions");
-    check(plan.target_is_mut ==
-              (target.kind == rx::SemanticType::Kind::Reference && target.is_mut) &&
-              plan.reborrow == reborrow && plan.steps.size() == steps.size(),
-          "coercion plans must retain final borrow mode and exact pointer-read count");
-    std::size_t index = 0;
-    for (const auto step : steps)
-        check(plan.steps.at(index++).kind == step,
-              "coercion pointer reads must follow the source's outer-to-inner order");
+          "coercion must record the exact pointer-load count without rewriting expressions");
 }
 
 void check_binding_and_call_queries() {
@@ -419,18 +407,8 @@ void check_expression_queries() {
               result.locals.at(result.let_bindings.at(&shared).index).type.same_type(
                   rx::SemanticType::reference(false, i32)) && !original.place.is_place,
           "fixed-target reference coercion must not overwrite the original &mut fact");
-    // 旧的预留表仍不填写；具体转换改由 coercion_plans 保存。
-    check(result.use_adjustments.empty(), "legacy adjustment placeholders must remain empty");
     const rx::UseSite initializer{&shared, rx::UseKind::Initializer, 0};
-    check_coercion_plan(result, initializer, borrow,
-                        rx::SemanticType::reference(true, i32),
-                        rx::SemanticType::reference(false, i32), {});
-    result.expressions.at(&borrow) = rx::ExpressionResult::value(i32);
-    check(result.coercion_plans.at(initializer).source_type.same_type(original.type) &&
-              result.coercion_plans.at(initializer).target_type.same_type(
-                  rx::SemanticType::reference(false, i32)),
-          "changing expression facts must not overwrite retained coercion plans");
-    result.expressions.at(&borrow) = original;
+    check_pointer_loads(result, initializer, borrow, original.type, 0);
     const auto &x = result.expressions.at(borrow.operand.get());
     const auto &read = checked_ast<rx::LetStatement>(body.statements.at(1));
     const auto &dereference = checked_ast<rx::UnaryExpression>(read.initializer);
@@ -574,12 +552,10 @@ void check_scalar_reference_operator_queries() {
     }
     const auto &main = checked_ast<rx::Function>(crate->items.at(1));
     // 函数体自身可以有固定目标记录，但运算符及其操作数不能冒充这种使用位置。
-    for (const auto &[site, plan] : result.coercion_plans)
+    for (const auto &[site, count] : result.pointer_load_counts)
         check(site.kind == rx::UseKind::FunctionBody && site.index == 0 &&
                   (site.parent == &function || site.parent == &main),
               "operator-specific reference matching must not invent coercion plans");
-    check(result.use_adjustments.empty(),
-          "reference operators must not invent legacy use adjustments");
 }
 
 // 检查 let、调用和返回的固定目标，区分引用链读取、同类型重借用和无标注移动。
@@ -604,38 +580,30 @@ void check_reference_coercion_queries() {
     )");
     const auto result = analyze_fixture(*crate);
     using T = rx::SemanticType;
-    using Step = rx::CoercionStepKind;
     const auto i32 = T::int_(T::IntKind::I32);
     const auto shared = T::reference(false, i32);
     const auto twice = T::reference(false, shared);
     const auto thrice = T::reference(false, twice);
     const auto writable = T::reference(true, i32);
     const auto &tail = checked_ast<rx::Function>(crate->items.at(0));
-    check_coercion_plan(result, {&tail, rx::UseKind::FunctionBody, 0},
-                        *tail.body, thrice, shared,
-                        {Step::Reference, Step::Reference});
+    check_pointer_loads(result, {&tail, rx::UseKind::FunctionBody, 0}, *tail.body, thrice, 2);
     const auto &returned = checked_ast<rx::Function>(crate->items.at(1));
     const auto &jump = checked_ast<rx::ReturnExpression>(
         &statement_expression(*returned.body, 0));
-    check_coercion_plan(result, {&jump, rx::UseKind::ReturnValue, 0},
-                        *jump.value, twice, shared, {Step::Reference});
-    check_coercion_plan(result, {&returned, rx::UseKind::FunctionBody, 0},
-                        *returned.body, T::never(), shared, {});
+    check_pointer_loads(result, {&jump, rx::UseKind::ReturnValue, 0}, *jump.value, twice, 1);
+    check_pointer_loads(result, {&returned, rx::UseKind::FunctionBody, 0},
+                         *returned.body, T::never(), 0);
     const auto &reborrow = checked_ast<rx::Function>(crate->items.at(2));
-    check_coercion_plan(result, {&reborrow, rx::UseKind::FunctionBody, 0},
-                        *reborrow.body, writable, writable, {}, true);
+    check_pointer_loads(result, {&reborrow, rx::UseKind::FunctionBody, 0},
+                         *reborrow.body, writable, 0);
     const auto &function = checked_ast<rx::Function>(crate->items.at(4));
     const auto &body = *function.body;
     const auto &nested = checked_ast<rx::LetStatement>(body.statements.at(0));
     const auto &shorter = checked_ast<rx::LetStatement>(body.statements.at(1));
     const auto &readonly = checked_ast<rx::LetStatement>(body.statements.at(2));
-    check_coercion_plan(result, {&nested, rx::UseKind::Initializer, 0},
-                        *nested.initializer, thrice, shared,
-                        {Step::Reference, Step::Reference});
-    check_coercion_plan(result, {&shorter, rx::UseKind::Initializer, 0},
-                        *shorter.initializer, thrice, twice, {Step::Reference});
-    check_coercion_plan(result, {&readonly, rx::UseKind::Initializer, 0},
-                        *readonly.initializer, writable, shared, {});
+    check_pointer_loads(result, {&nested, rx::UseKind::Initializer, 0}, *nested.initializer, thrice, 2);
+    check_pointer_loads(result, {&shorter, rx::UseKind::Initializer, 0}, *shorter.initializer, thrice, 1);
+    check_pointer_loads(result, {&readonly, rx::UseKind::Initializer, 0}, *readonly.initializer, writable, 0);
     // 固定目标穿过多层块，但块和最终路径的原始类型都不能提前变成 &i32。
     for (const auto *expression : std::array<const rx::Expression *, 3>{
              tail.body.get(), nested.initializer.get(), jump.value.get()}) {
@@ -651,30 +619,24 @@ void check_reference_coercion_queries() {
     }
     const auto &scope = checked_ast<rx::BlockExpression>(&statement_expression(body, 3));
     const auto &again = checked_ast<rx::LetStatement>(scope.statements.at(0));
-    check_coercion_plan(result, {&again, rx::UseKind::Initializer, 0},
-                        *again.initializer, writable, writable, {}, true);
+    check_pointer_loads(result, {&again, rx::UseKind::Initializer, 0}, *again.initializer, writable, 0);
     const auto &inner_call = checked_ast<rx::CallExpression>(&statement_expression(scope, 1));
     const auto &outer_call = checked_ast<rx::CallExpression>(&statement_expression(body, 4));
     for (const auto *call : {&inner_call, &outer_call}) {
-        check_coercion_plan(result, {call, rx::UseKind::Argument, 0},
-                            *call->arguments.at(0), thrice, shared,
-                            {Step::Reference, Step::Reference});
-        check_coercion_plan(result, {call, rx::UseKind::Argument, 1},
-                            *call->arguments.at(1), thrice, twice, {Step::Reference});
-        check_coercion_plan(result, {call, rx::UseKind::Argument, 2},
-                            *call->arguments.at(2), writable, writable, {}, true);
+        check_pointer_loads(result, {call, rx::UseKind::Argument, 0}, *call->arguments.at(0), thrice, 2);
+        check_pointer_loads(result, {call, rx::UseKind::Argument, 1}, *call->arguments.at(1), thrice, 1);
+        check_pointer_loads(result, {call, rx::UseKind::Argument, 2}, *call->arguments.at(2), writable, 0);
     }
     const auto &argument_block = checked_ast<rx::BlockExpression>(inner_call.arguments.at(1));
     check(result.expressions.at(argument_block.tail.get()).type.same_type(thrice),
           "argument block tails must not be rewritten to the parameter type");
     const auto &moved = checked_ast<rx::LetStatement>(body.statements.at(5));
-    check(!result.coercion_plans.contains({&moved, rx::UseKind::Initializer, 0}) &&
+    check(!result.pointer_load_counts.contains({&moved, rx::UseKind::Initializer, 0}) &&
               result.expressions.at(moved.initializer.get()).type.same_type(writable) &&
               result.locals.at(result.let_bindings.at(&moved).index).type.same_type(writable),
           "an unannotated let must move &mut without acquiring a reborrow plan");
-    check(!result.coercion_plans.contains({&again, rx::UseKind::Argument, 0}) &&
-              !result.coercion_plans.contains({&outer_call, rx::UseKind::Argument, 3}) &&
-              result.use_adjustments.empty(),
+    check(!result.pointer_load_counts.contains({&again, rx::UseKind::Argument, 0}) &&
+              !result.pointer_load_counts.contains({&outer_call, rx::UseKind::Argument, 3}),
           "coercion keys must distinguish parent, use kind and argument index");
 }
 
@@ -714,29 +676,24 @@ void check_control_flow_coercion_queries() {
     check(result.expressions.at(&loop).type.same_type(shared),
           "an unreachable break must still contribute to the loop result type");
     for (const auto *edge : {&first, &second, &unreachable}) {
-        check(result.break_targets.at(edge) == result.loop_expressions.at(&loop),
-              "all result edges must refer to the same loop");
-        check_coercion_plan(result, {edge, UseKind::BreakValue, 0}, *edge->value,
-                            edge == &unreachable ? shared : writable, shared, {});
+        check_pointer_loads(result, {edge, UseKind::BreakValue, 0}, *edge->value,
+                             edge == &unreachable ? shared : writable, 0);
     }
 
     const auto &from_if = checked_ast<rx::LetStatement>(facts.body->statements.at(1));
     const auto &choice = checked_ast<rx::IfExpression>(from_if.initializer);
-    check_coercion_plan(result, {&choice, UseKind::IfBranch, 0}, *choice.then,
-                        twice, shared, {rx::CoercionStepKind::Reference});
-    check_coercion_plan(result, {&choice, UseKind::IfBranch, 1}, *choice.else_, shared, shared, {});
+    check_pointer_loads(result, {&choice, UseKind::IfBranch, 0}, *choice.then, twice, 1);
+    check_pointer_loads(result, {&choice, UseKind::IfBranch, 1}, *choice.else_, shared, 0);
 
     const auto &fixed = checked_ast<rx::Function>(crate->items.at(1));
     const auto &chosen = checked_ast<rx::LetStatement>(fixed.body->statements.at(0));
     const auto &fixed_if = checked_ast<rx::IfExpression>(chosen.initializer);
-    check_coercion_plan(result, {&fixed_if, UseKind::IfBranch, 0}, *fixed_if.then,
-                        writable, writable, {}, true);
-    check_coercion_plan(result, {&fixed_if, UseKind::IfBranch, 1}, *fixed_if.else_,
-                        writable, writable, {}, true);
+    check_pointer_loads(result, {&fixed_if, UseKind::IfBranch, 0}, *fixed_if.then, writable, 0);
+    check_pointer_loads(result, {&fixed_if, UseKind::IfBranch, 1}, *fixed_if.else_, writable, 0);
     const auto &number = checked_ast<rx::LetStatement>(fixed.body->statements.at(1));
     const auto &fixed_loop = checked_ast<rx::LoopExpression>(number.initializer);
     const auto &fixed_break = checked_ast<rx::BreakExpression>(&statement_expression(*fixed_loop.body, 0));
-    check_coercion_plan(result, {&fixed_break, UseKind::BreakValue, 0}, *fixed_break.value, u32, u32, {});
+    check_pointer_loads(result, {&fixed_break, UseKind::BreakValue, 0}, *fixed_break.value, u32, 0);
 }
 
 void check_aggregate_coercion_queries() {
@@ -764,7 +721,6 @@ void check_aggregate_coercion_queries() {
     )");
     const auto result = analyze_fixture(*crate);
     using T = rx::SemanticType;
-    using Step = rx::CoercionStepKind;
     const auto i32 = T::int_(T::IntKind::I32);
     const auto shared = T::reference(false, i32);
     const auto twice = T::reference(false, shared);
@@ -774,52 +730,35 @@ void check_aggregate_coercion_queries() {
     const auto &body = *function.body;
     const auto &assignment = checked_ast<rx::AssignmentExpression>(
         &statement_expression(body, 1));
-    check_coercion_plan(result, {&assignment, rx::UseKind::AssignmentValue, 0},
-                        *assignment.right, thrice, shared,
-                        {Step::Reference, Step::Reference});
+    check_pointer_loads(result, {&assignment, rx::UseKind::AssignmentValue, 0}, *assignment.right, thrice, 2);
     const auto &holder = checked_ast<rx::LetStatement>(body.statements.at(2));
     const auto &constructed = checked_ast<rx::StructExpression>(holder.initializer);
-    check_coercion_plan(result, {&constructed, rx::UseKind::Field, 0},
-                        *constructed.fields.at(0).value, thrice, twice, {Step::Reference});
-    check_coercion_plan(result, {&constructed, rx::UseKind::Field, 1},
-                        *constructed.fields.at(1).value, thrice, shared,
-                        {Step::Reference, Step::Reference});
+    check_pointer_loads(result, {&constructed, rx::UseKind::Field, 0}, *constructed.fields.at(0).value, thrice, 1);
+    check_pointer_loads(result, {&constructed, rx::UseKind::Field, 1}, *constructed.fields.at(1).value, thrice, 2);
     const auto &method = checked_ast<rx::MethodCallExpression>(&statement_expression(body, 3));
-    check_coercion_plan(result, {&method, rx::UseKind::Argument, 0},
-                        *method.arguments.at(0), thrice, shared,
-                        {Step::Reference, Step::Reference});
-    check_coercion_plan(result, {&method, rx::UseKind::Argument, 1},
-                        *method.arguments.at(1), thrice, twice, {Step::Reference});
+    check_pointer_loads(result, {&method, rx::UseKind::Argument, 0}, *method.arguments.at(0), thrice, 2);
+    check_pointer_loads(result, {&method, rx::UseKind::Argument, 1}, *method.arguments.at(1), thrice, 1);
     const auto &mutable_method = checked_ast<rx::MethodCallExpression>(
         &statement_expression(body, 4));
-    check_coercion_plan(result, {&mutable_method, rx::UseKind::Argument, 0},
-                        *mutable_method.arguments.at(0), writable, writable, {}, true);
+    check_pointer_loads(result, {&mutable_method, rx::UseKind::Argument, 0}, *mutable_method.arguments.at(0), writable, 0);
     const auto &qualified = checked_ast<rx::CallExpression>(&statement_expression(body, 5));
     const auto receiver = T::reference(false, T::struct_(result.structs.at(0).get()));
-    check_coercion_plan(result, {&qualified, rx::UseKind::Argument, 0},
-                        *qualified.arguments.at(0), receiver, receiver, {});
-    check_coercion_plan(result, {&qualified, rx::UseKind::Argument, 1},
-                        *qualified.arguments.at(1), thrice, shared,
-                        {Step::Reference, Step::Reference});
-    check_coercion_plan(result, {&qualified, rx::UseKind::Argument, 2},
-                        *qualified.arguments.at(2), thrice, twice, {Step::Reference});
+    check_pointer_loads(result, {&qualified, rx::UseKind::Argument, 0}, *qualified.arguments.at(0), receiver, 0);
+    check_pointer_loads(result, {&qualified, rx::UseKind::Argument, 1}, *qualified.arguments.at(1), thrice, 2);
+    check_pointer_loads(result, {&qualified, rx::UseKind::Argument, 2}, *qualified.arguments.at(2), thrice, 1);
     const auto &unboxed = checked_ast<rx::LetStatement>(body.statements.at(6));
-    check_coercion_plan(result, {&unboxed, rx::UseKind::Initializer, 0},
-                        *unboxed.initializer, T::reference(false, T::boxed(T::boxed(i32))),
-                        shared, {Step::Box, Step::Box});
+    check_pointer_loads(result, {&unboxed, rx::UseKind::Initializer, 0},
+                         *unboxed.initializer, T::reference(false, T::boxed(T::boxed(i32))), 2);
     const auto &mixed = checked_ast<rx::LetStatement>(body.statements.at(7));
-    check_coercion_plan(result, {&mixed, rx::UseKind::Initializer, 0},
-                        *mixed.initializer, T::reference(false, T::boxed(shared)),
-                        shared, {Step::Box, Step::Reference});
+    check_pointer_loads(result, {&mixed, rx::UseKind::Initializer, 0},
+                         *mixed.initializer, T::reference(false, T::boxed(shared)), 2);
     const auto &reversed = checked_ast<rx::LetStatement>(body.statements.at(8));
-    check_coercion_plan(result, {&reversed, rx::UseKind::Initializer, 0},
+    check_pointer_loads(result, {&reversed, rx::UseKind::Initializer, 0},
                         *reversed.initializer,
-                        T::reference(false, T::reference(false, T::boxed(i32))),
-                        shared, {Step::Reference, Step::Box});
+                         T::reference(false, T::reference(false, T::boxed(i32))), 2);
     const auto &mutable_box = checked_ast<rx::LetStatement>(body.statements.at(9));
-    check_coercion_plan(result, {&mutable_box, rx::UseKind::Initializer, 0},
-                        *mutable_box.initializer, T::reference(true, T::boxed(i32)),
-                        writable, {Step::Box});
+    check_pointer_loads(result, {&mutable_box, rx::UseKind::Initializer, 0},
+                         *mutable_box.initializer, T::reference(true, T::boxed(i32)), 1);
 }
 
 // P8.1：同名函数按声明区分；点调用记录的调整不改变原接收者的类型。
@@ -903,8 +842,7 @@ void check_user_call_targets() {
         return call;
     };
     const auto &qualified = expect_direct(6, data_get.id);
-    check_coercion_plan(result, {&qualified, rx::UseKind::Argument, 0},
-                        *qualified.arguments.at(0), deep, shared, {rx::CoercionStepKind::Reference});
+    check_pointer_loads(result, {&qualified, rx::UseKind::Argument, 0}, *qualified.arguments.at(0), deep, 1);
     expect_direct(7, other_get.id);
     expect_direct(8, result.function_declarations.at(&get));
     const auto &named_make = expect_direct(9, make.id);
@@ -1024,34 +962,25 @@ void check_array_coercion_queries() {
         const auto &binding = checked_ast<rx::LetStatement>(function.body->statements.at(index));
         return checked_ast<rx::ArrayExpression>(binding.initializer);
     };
-    using Step = rx::CoercionStepKind;
     using Use = rx::UseKind;
     const auto &inferred = array_at(0);
     check(result.expressions.at(&inferred).type.same_type(rx::SemanticType::array(shared, 3)),
           "所有数组元素必须使用同一个最终 LUB");
-    check_coercion_plan(result, {&inferred, Use::ArrayElement, 0},
-                        *inferred.elements.at(0), deep, shared, {Step::Reference});
-    check_coercion_plan(result, {&inferred, Use::ArrayElement, 1},
-                        *inferred.elements.at(1), deep, shared, {Step::Reference});
-    check_coercion_plan(result, {&inferred, Use::ArrayElement, 2},
-                        *inferred.elements.at(2), shared, shared, {});
+    check_pointer_loads(result, {&inferred, Use::ArrayElement, 0}, *inferred.elements.at(0), deep, 1);
+    check_pointer_loads(result, {&inferred, Use::ArrayElement, 1}, *inferred.elements.at(1), deep, 1);
+    check_pointer_loads(result, {&inferred, Use::ArrayElement, 2}, *inferred.elements.at(2), shared, 0);
     const auto &reversed = array_at(1);
-    check_coercion_plan(result, {&reversed, Use::ArrayElement, 1},
-                        *reversed.elements.at(1), deep, shared, {Step::Reference});
+    check_pointer_loads(result, {&reversed, Use::ArrayElement, 1}, *reversed.elements.at(1), deep, 1);
     const auto &fixed = array_at(2);
-    check_coercion_plan(result, {&fixed, Use::ArrayElement, 0},
-                        *fixed.elements.at(0), deep, shared, {Step::Reference});
+    check_pointer_loads(result, {&fixed, Use::ArrayElement, 0}, *fixed.elements.at(0), deep, 1);
     const auto &repeat = array_at(3);
-    check_coercion_plan(result, {&repeat, Use::ArrayElement, 0},
-                        *repeat.repeat_value, deep, shared, {Step::Reference});
-    check(!result.coercion_plans.count({&repeat, Use::ArrayElement, 1}),
+    check_pointer_loads(result, {&repeat, Use::ArrayElement, 0}, *repeat.repeat_value, deep, 1);
+    check(!result.pointer_load_counts.count({&repeat, Use::ArrayElement, 1}),
           "重复元素只有一个转换位置，不按数组长度记录");
     const auto &identity = array_at(4);
-    check_coercion_plan(result, {&identity, Use::ArrayElement, 0},
-                        *identity.repeat_value, i32, i32, {});
+    check_pointer_loads(result, {&identity, Use::ArrayElement, 0}, *identity.repeat_value, i32, 0);
     const auto &reborrowed = array_at(5);
-    check_coercion_plan(result, {&reborrowed, Use::ArrayElement, 0},
-                        *reborrowed.elements.at(0), writable, shared, {});
+    check_pointer_loads(result, {&reborrowed, Use::ArrayElement, 0}, *reborrowed.elements.at(0), writable, 0);
 }
 
 void check_semantic_result_ownership() {

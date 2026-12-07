@@ -45,7 +45,7 @@
 | P6-08 | 已接入：runner `p64-early-return` 覆盖 call/赋值/外层逻辑；entry 检查左右侧提前离开不写假结果 | 无额外矩阵缺口记录 |
 | P6-09 | 已接入：entry `check_while` 检查条件、回边及入口 slot；runner `p65-while-condition`、短路条件/零轮/提前返回 | 无额外矩阵缺口记录 |
 | P6-10 | 已接入：runner `p66-loop-control`、`p67-unit-and-bool-break` 的 unit break；entry 检查无出口 loop | 不执行无出口函数来“证明”终止，main 只验证其模块能生成 |
-| P6-11 | 已接入：entry `check_loop_targets` 对照 LoopId 与实际跳转；runner `p66-nested-targets` | 已有代表性嵌套组合，不声称穷尽任意嵌套深度 |
+| P6-11 | 已接入：entry `check_loop_targets` 检查内外层的实际跳转目标；runner `p66-nested-targets` | 已有代表性嵌套组合，不声称穷尽任意嵌套深度 |
 | P6-12 | 已接入：entry `check_loop_results` 检查各 break 写槽后跳同一出口；runner `p67-break-value`、嵌套 break 操作数 | 无额外矩阵缺口记录 |
 | P6-13 | 部分：runner `p67-reference-lub` 执行 &mut→& 的 if 种子；`p67-result-edge-adjustments` 覆盖实际需要 load 的引用结果转换 | &mut/& 的 if 分支交换顺序及 never 混合的完整矩阵待补 |
 | P6-14 | 部分：runner `p67-result-edge-adjustments` 覆盖两条引用 break 和单条显式固定目标；嵌套整数 break 另有回归 | 三条 break（前两条 &mut、末条 &）的有/无期望类型及内层引用 LUB 隔离矩阵未补齐 |

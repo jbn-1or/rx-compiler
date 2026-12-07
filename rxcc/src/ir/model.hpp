@@ -78,18 +78,11 @@ bool valid_constant(const Operand &operand);
 
 // Internal 表示函数只在当前模块可见，External 表示函数符号可以跨模块链接。
 enum class Linkage { Internal, External };
-// 一个降级后的形参；按值聚合通过 ptr 传递调用方准备的快照。
-struct ParameterABI {
-    Type type = Type::Void; // LLVM 参数类型；有效形参不能是 void。
-    std::optional<StorageType> by_value_storage = std::nullopt; // 仅按值聚合参数带快照存储类型。
-    bool operator==(const ParameterABI &) const = default;
-};
-
 // 内部调用的共享 ABI：声明、定义、调用和 return 都读取这一份描述。
 // result_storage 有值时，IR 返回 void，聚合结果写入调用者提供的首个 ptr 形参。
 struct FunctionABI {
     Type result = Type::Void; // LLVM 返回类型；void 表示不直接返回数据。
-    std::vector<ParameterABI> parameters; // 按传递顺序排列的形参，包含隐藏结果指针（若有）。
+    std::vector<Type> parameters; // LLVM 形参类型，包含隐藏结果指针（若有）。
     std::optional<StorageType> result_storage = std::nullopt; // 聚合返回的调用者结果存储类型。
     bool operator==(const FunctionABI &) const = default;
 };
@@ -103,6 +96,7 @@ struct Call {
 };
 // 保存 alloca 指令要分配的存储类型和对齐值。
 struct Alloca {
+    ValueId result; // 分配所得的 ptr 值。
     StorageType storage_type; // 分配出的存储单元保存的存储类型，允许命名结构体和数组。
     uint32_t alignment; // 分配地址的对齐字节数，必须是非零的 2 的幂。
 };
@@ -111,15 +105,14 @@ struct Alloca {
 struct GetElementPtr {
     StorageType source_type; // 基址指向的存储类型，决定下标如何解释。
     Operand base; // 基址操作数，IR 类型必须为 ptr。
-    std::vector<Operand> indices; // 依次为指针下标和字段/数组下标，均为 i32。
+    Operand member_index; // i32 字段或元素下标；首下标固定为 0，不另存。
 };
-// 检查 GEP 至少包含指针下标和一次投影，各下标为 i32，且字段选择有效。
+// 检查成员下标为 i32；结构体和 Vec 的字段下标还必须是有效的常量。
 // 不检查操作数归属、定义位置或源类型布局。
-bool valid_gep_indices(const Module &module, const StorageType &source_type,
-                       const std::vector<Operand> &indices);
-// 保存 load 指令从哪个地址读取哪种类型。
+bool valid_member_index(const Module &module, const StorageType &source_type,
+                        const Operand &member_index);
+// 保存 load 指令的地址和对齐；读取类型由指令结果类型给出。
 struct Load {
-    Type storage_type; // 读取的 IR 类型；支持 i32、i8 和 ptr。
     Operand address; // 要读取的地址操作数，类型必须是 ptr。
     uint32_t alignment; // 地址的对齐字节数，必须是非零的 2 的幂。
 };
@@ -136,12 +129,10 @@ bool valid_storage(const StorageType &type, uint32_t alignment);
 // 保存 zext 指令：把较窄整数的无符号位模式扩展成较宽整数。
 struct ZExt {
     Operand value; // 要扩展的输入值，类型必须是整数。
-    Type target_type; // 扩展后的结果类型，位宽必须大于输入类型。
 };
 // 保存 trunc 指令：把较宽整数截断成较窄整数。
 struct Trunc {
     Operand value; // 要截断的输入值，类型必须是整数。
-    Type target_type; // 截断后的结果类型，位宽必须小于输入类型。
 };
 // 整数和 bool 的二元运算指令；移位操作数需要先掩码低 5 位。
 enum class BinaryOp {
@@ -196,13 +187,13 @@ struct Compare {
     Operand left;         // 先求值的左操作数
     Operand right;        // 后求值的右操作数
 };
-// 普通指令的具体操作：调用、入口分配、读写、二元运算、移位、比较和整数扩展/截断。
-using Operation = std::variant<Call, Alloca, GetElementPtr, Load, Store, ZExt,
+// 普通指令的具体操作；入口分配单独保存。
+using Operation = std::variant<Call, GetElementPtr, Load, Store, ZExt,
                                Trunc, BinaryOperation, Compare>;
 // 保存一条普通指令的操作、结果类型，以及有返回数据时分配的结果 ID。
 struct Instruction {
     std::optional<ValueId> result; // 结果值的 ID；无结果指令为空。
-    Type type; // 结果的 IR 类型，无结果指令为 Void。
+    Type result_type; // 结果的 IR 类型，无结果指令为 Void。
     Operation operation; // 这条指令的具体操作及操作数。
 };
 
@@ -215,16 +206,15 @@ struct Branch {
     BlockId target; // 要进入的目标块，必须属于当前函数且不能是入口块。
 };
 // 表示条件跳转；条件必须是 i1，运行时会从两条边中选择一条。
-struct CondBranch {
+struct ConditionalBranch {
     Operand condition;  // 用于选择的 i1 条件，可以是常量或前面指令的结果。
     BlockId when_true;  // 条件为 true 时进入的目标块。
     BlockId when_false; // 条件为 false 时进入的目标块。
 };
 // 表示一条终结指令：ret、br 或 condbr。
-using Terminator = std::variant<Return, Branch, CondBranch>;
+using Terminator = std::variant<Return, Branch, ConditionalBranch>;
 // 保存一段顺序执行的指令，最后必须有一条结束该块的终结指令。
 struct BasicBlock {
-    BlockId id; // 这个块的 ID，用来查找块，并生成 bb_<下标> 形式的标签。
     std::vector<Instruction> instructions; // 按执行顺序排列的普通指令，不包含末尾的终结指令。
     std::optional<Terminator> terminator; // 结束这个块的指令；构建时可以暂缺，但模块检查通过前必须补上。
 };
@@ -240,14 +230,14 @@ struct Function {
     Linkage linkage; // 符号链接属性，决定是否仅在模块内部可见。
     FunctionABI abi; // 函数签名和按值聚合存储信息。
     std::vector<Type> value_types; // 记录每个参数和指令结果的类型，ValueId.index 是这张表的下标。
-    std::vector<Instruction> entry_allocas; // 固定分配总是在入口正文之前输出，不改变正文的求值顺序。
+    std::vector<Alloca> entry_allocas; // 固定分配总是在入口正文之前输出，不改变正文的求值顺序。
     std::vector<BasicBlock> blocks; // 按创建顺序保存的基本块；定义的第一个块为入口块。
 
     // 判断函数是否只有声明、没有函数体；内部函数不能一直保持声明状态。
     bool is_declaration() const { return blocks.empty(); }
     // 参数占用最前面的值编号，按签名和序号直接构造操作数，不另存参数表。
     Operand argument(std::size_t parameter_index) const {
-        return Operand::local(abi.parameters.at(parameter_index).type,
+        return Operand::local(abi.parameters.at(parameter_index),
                               ValueId{id, parameter_index});
     }
     // 为新指令结果分配 ID 并保存类型；调用方还需要把它记录为指令结果。
@@ -261,12 +251,14 @@ struct Function {
     bool contains(const Operand &operand) const;
 };
 
+// 跳转只能指向当前函数中存在的非入口块。
+bool valid_jump_target(const Function &function, BlockId target);
+
 // 模块类型表中的一个命名结构体定义。
 // 名称不带前导 %；字段是存储类型，bool 已映射为 i8，引用/Box 已映射为 ptr。
 struct NamedType {
     std::string name; // LLVM 类型名，例如 __rx_struct_0。
     std::vector<StorageType> fields; // 按声明顺序保存的字段存储类型。
-    bool defined = false; // 是否已经补齐字段定义；false 时不能用于布局或输出。
 };
 
 // 固定生成 RV32 的 32 位小端代码，不使用运行编译器的机器的数据布局。
@@ -301,18 +293,12 @@ public:
     // 返回按添加顺序保存的函数表，不允许通过这个接口修改函数表本身。
     const auto &functions() const { return functions_; }
 
-    // 登记一个命名结构体类型并返回它在类型表中的下标。
-    // 先登记身份、后补字段，允许经 Box/Vec 引用尚未完成定义的结构体。
-    std::size_t add_named_type(std::string name);
-    // 为一个已登记的类型补齐按声明顺序排列的字段存储类型。
-    void define_named_type(std::size_t index, std::vector<StorageType> fields);
+    // 添加完整的结构体定义并返回下标；所有类型添加后才能查询布局。
+    std::size_t add_named_type(std::string name, std::vector<StorageType> fields);
     // 按登记顺序返回全部命名结构体类型。
     const std::vector<NamedType> &named_types() const { return named_types_; }
     // 按类型表下标返回命名结构体；下标越界时抛出 logic_error。
     const NamedType &named_type(std::size_t index) const;
-
-    std::string target_triple = rv32_triple; // LLVM 目标三元组，指定生成代码使用的架构和目标环境。
-    std::string data_layout = rv32_data_layout; // LLVM 数据布局字符串，描述目标的字节序、指针宽度和对齐规则。
 
 private:
     uint64_t identity_; // 当前进程内唯一的模块编号，用来区分不同模块中下标相同的函数。

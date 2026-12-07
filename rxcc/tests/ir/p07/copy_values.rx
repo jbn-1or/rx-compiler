@@ -1,5 +1,7 @@
 #[derive(Clone, Copy)]
 struct Pair { first: i32, second: i32 }
+#[derive(Clone, Copy)]
+struct Padded { first: bool, value: i32, last: bool }
 fn main() {
     let original = Pair { first: 1, second: 2 };
     let mut copied = original;
@@ -15,4 +17,14 @@ fn main() {
     println_i32(b[0]);
     copied = copied;
     println_i32(copied.first);
+    let original = [Padded { first: true, value: 11, last: false }; 2];
+    let mut copied = original;
+    copied[0].value = 12;
+    copied[1].first = false;
+    println_i32(original[0].value);
+    println_i32(copied[0].value);
+    println_i32(original[1].first as i32);
+    println_i32(copied[1].first as i32);
+    copied = copied;
+    println_i32(copied[0].value);
 }

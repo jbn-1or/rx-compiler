@@ -28,7 +28,6 @@ struct LoopFrame {
     enum class Kind { While, Loop, WhileConditionBarrier };
 
     Kind kind = Kind::While;
-    std::optional<LoopId> id; // 当前循环的身份；条件屏障没有对应循环。
     std::optional<SemanticType> expected;
     std::vector<BreakValueRecord> break_values;
 };

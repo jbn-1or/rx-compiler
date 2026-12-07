@@ -42,13 +42,6 @@ bool define_value(const Function &function, DefinitionTable &definitions,
 // dominators[b][d] 表示 d 支配可达块 b；不可达块的行、列均为 false。
 using DominatorTable = std::vector<std::vector<bool>>;
 
-// 跳转目标必须属于当前函数、下标有效，并且不能是入口块。
-// 入口块没有前驱，跳回入口会让函数重跑一遍参数存储，不能当作普通循环处理。
-bool valid_jump_target(const Function &function, BlockId target) {
-    return target.function == function.id &&
-           target.index < function.blocks.size() && target.index != 0;
-}
-
 // 判断操作数在某个使用点能否使用。
 // 常量直接可用；参数和入口分配在整个函数中可用；普通指令结果必须同块先定义，
 // 或者其定义块支配当前块。use_order 是当前指令或终结指令在块内的位置。
@@ -82,7 +75,7 @@ bool check_parameters(const Function &function, DefinitionTable &definitions,
          parameter_index < parameters.size(); ++parameter_index) {
         // 参数身份由签名序号决定；值类型表仍须匹配，而且不能重复定义。
         if (!define_value(function, definitions, {function.id, parameter_index},
-                          parameters[parameter_index].type,
+                          parameters[parameter_index],
                           {.before_entry = true}))
             return report_error(diagnostics, function,
                                 "函数参数身份或类型无效");
@@ -105,18 +98,15 @@ bool check_declaration(const Function &function,
 bool check_entry_allocas(LayoutService &layouts, const Function &function,
                          DefinitionTable &definitions,
                          std::ostream &diagnostics) {
-    for (const auto &instruction : function.entry_allocas) {
-        const auto *allocation = std::get_if<Alloca>(&instruction.operation);
-        if (!allocation ||
-            !valid_storage(allocation->storage_type, allocation->alignment) ||
-            instruction.type != Type::Ptr || !instruction.result ||
-            !define_value(function, definitions, *instruction.result, Type::Ptr,
+    for (const auto &allocation : function.entry_allocas) {
+        if (!valid_storage(allocation.storage_type, allocation.alignment) ||
+            !define_value(function, definitions, allocation.result, Type::Ptr,
                           {.before_entry = true}))
             return report_error(diagnostics, function,
                                 "入口 alloca 类型、对齐或结果无效");
         // 聚合 alloca 还必须在模块类型表完成后能算出有限布局。
         try {
-            (void)layouts.layout(allocation->storage_type);
+            (void)layouts.layout(allocation.storage_type);
         } catch (const std::logic_error &) {
             return report_error(diagnostics, function,
                                 "入口 alloca 聚合布局无效");
@@ -134,6 +124,11 @@ bool check_instruction(const Module &module, LayoutService &layouts,
                        const DominatorTable &dominators,
                        std::size_t use_block, std::size_t use_order,
                        std::ostream &diagnostics) {
+    // 同一指令的所有操作数共享函数、定义表和使用位置。
+    const auto available = [&](const Operand &operand) {
+        return operand_available(function, definitions, dominators, use_block,
+                                 use_order, operand);
+    };
     if (const auto *call = std::get_if<Call>(&instruction.operation)) {
         if (!module.contains(call->function))
             return report_error(diagnostics, function,
@@ -141,37 +136,32 @@ bool check_instruction(const Module &module, LayoutService &layouts,
         const auto &callee_abi = module.function(call->function).abi;
         // 实参数量、结果类型和“是否有结果值”必须与被调用签名一致。
         if (call->arguments.size() != callee_abi.parameters.size() ||
-            instruction.type != callee_abi.result ||
+            instruction.result_type != callee_abi.result ||
             instruction.result.has_value() !=
                 (callee_abi.result != Type::Void))
             return report_error(diagnostics, function,
                                 "call 的签名或结果不一致");
         for (std::size_t argument_index = 0;
              argument_index < call->arguments.size(); ++argument_index)
-            if (!operand_available(function, definitions, dominators, use_block,
-                                   use_order, call->arguments[argument_index]) ||
+            if (!available(call->arguments[argument_index]) ||
                 call->arguments[argument_index].type !=
-                     callee_abi.parameters[argument_index].type)
+                      callee_abi.parameters[argument_index])
                 return report_error(diagnostics, function,
                                     "call 操作数类型、归属或定义位置无效");
     } else if (const auto *load = std::get_if<Load>(&instruction.operation)) {
-        // 读取类型和对齐合法，结果类型匹配，地址必须是可用的 ptr。
-        if (!valid_storage(load->storage_type, load->alignment) ||
-            instruction.type != load->storage_type ||
+        // 读取类型由结果类型给出，地址必须是可用的 ptr。
+        if (!valid_storage(instruction.result_type, load->alignment) ||
             !instruction.result || load->address.type != Type::Ptr ||
-            !operand_available(function, definitions, dominators, use_block,
-                               use_order, load->address))
+            !available(load->address))
             return report_error(diagnostics, function,
                                 "load 类型、地址、对齐或结果无效");
     } else if (const auto *store = std::get_if<Store>(&instruction.operation)) {
         // 值本身决定写入类型；对齐合法、地址可用，且 store 不产生结果。
         if (!valid_storage(store->value.type, store->alignment) ||
-            instruction.type != Type::Void || instruction.result ||
-            !operand_available(function, definitions, dominators, use_block,
-                               use_order, store->value) ||
+            instruction.result_type != Type::Void || instruction.result ||
+            !available(store->value) ||
             store->address.type != Type::Ptr ||
-            !operand_available(function, definitions, dominators, use_block,
-                               use_order, store->address))
+            !available(store->address))
             return report_error(diagnostics, function,
                                 "store 类型、地址、对齐或结果无效");
     } else if (const auto *binary =
@@ -179,11 +169,8 @@ bool check_instruction(const Module &module, LayoutService &layouts,
         // 两侧类型必须一致且适合该指令，结果类型与操作数类型相同。
         if (binary->left.type != binary->right.type ||
             !valid_binary_type(binary->operation, binary->left.type) ||
-            instruction.type != binary->left.type || !instruction.result ||
-            !operand_available(function, definitions, dominators, use_block,
-                               use_order, binary->left) ||
-            !operand_available(function, definitions, dominators, use_block,
-                               use_order, binary->right))
+            instruction.result_type != binary->left.type || !instruction.result ||
+            !available(binary->left) || !available(binary->right))
             return report_error(diagnostics, function,
                                 "二元运算的操作数或结果类型无效");
     } else if (const auto *comparison =
@@ -192,32 +179,25 @@ bool check_instruction(const Module &module, LayoutService &layouts,
         if (comparison->left.type != comparison->right.type ||
             !valid_comparison(comparison->predicate,
                               comparison->left.type) ||
-            instruction.type != Type::I1 || !instruction.result ||
-            !operand_available(function, definitions, dominators, use_block,
-                               use_order, comparison->left) ||
-            !operand_available(function, definitions, dominators, use_block,
-                               use_order, comparison->right))
+            instruction.result_type != Type::I1 || !instruction.result ||
+            !available(comparison->left) || !available(comparison->right))
             return report_error(diagnostics, function,
                                 "比较谓词、操作数或结果类型无效");
     } else if (const auto *extension = std::get_if<ZExt>(&instruction.operation)) {
-        // zext 只允许较窄整数到较宽整数，结果类型等于目标类型。
-        if (!is_narrower_integer(extension->value.type, extension->target_type) ||
-            instruction.type != extension->target_type || !instruction.result ||
-            !operand_available(function, definitions, dominators, use_block,
-                               use_order, extension->value))
+        // zext 只允许较窄整数到较宽整数，目标类型由指令结果给出。
+        if (!is_narrower_integer(extension->value.type, instruction.result_type) ||
+            !instruction.result || !available(extension->value))
             return report_error(diagnostics, function,
                                 "zext 类型、操作数或结果无效");
     } else if (const auto *truncation = std::get_if<Trunc>(&instruction.operation)) {
         // 源和目标都必须是整数；非整数的位宽 0 不能当作合法截断目标。
-        if (!is_narrower_integer(truncation->target_type, truncation->value.type) ||
-            instruction.type != truncation->target_type || !instruction.result ||
-            !operand_available(function, definitions, dominators, use_block,
-                               use_order, truncation->value))
+        if (!is_narrower_integer(instruction.result_type, truncation->value.type) ||
+            !instruction.result || !available(truncation->value))
             return report_error(diagnostics, function,
                                 "trunc 类型、操作数或结果无效");
     } else if (const auto *gep = std::get_if<GetElementPtr>(&instruction.operation)) {
         // GEP 结果必须是 ptr；源存储类型必须是结构/数组/Vec 且能计算布局。
-        if (!valid_gep_indices(module, gep->source_type, gep->indices))
+        if (!valid_member_index(module, gep->source_type, gep->member_index))
             return report_error(diagnostics, function,
                                 "getelementptr 下标与源存储类型不匹配");
         try {
@@ -226,20 +206,14 @@ bool check_instruction(const Module &module, LayoutService &layouts,
             return report_error(diagnostics, function,
                                 "getelementptr 源存储类型布局无效");
         }
-        if (instruction.type != Type::Ptr || !instruction.result ||
+        if (instruction.result_type != Type::Ptr || !instruction.result ||
             gep->base.type != Type::Ptr ||
-            !operand_available(function, definitions, dominators, use_block,
-                               use_order, gep->base))
+            !available(gep->base))
             return report_error(diagnostics, function,
                                 "getelementptr 基址或结果类型无效");
-        for (const auto &index : gep->indices)
-            if (!operand_available(function, definitions, dominators, use_block,
-                                   use_order, index))
-                return report_error(diagnostics, function,
-                                    "getelementptr 下标操作数不可用");
-    } else {
-        return report_error(diagnostics, function,
-                            "alloca 只能出现在入口分配区");
+        if (!available(gep->member_index))
+            return report_error(diagnostics, function,
+                                "getelementptr 下标操作数不可用");
     }
     return true;
 }
@@ -274,7 +248,7 @@ bool check_block(const Module &module, LayoutService &layouts, const Function &f
             return report_error(diagnostics, function,
                                 "ret 的操作数、定义位置或返回类型无效");
         }
-    } else if (const auto *conditional = std::get_if<CondBranch>(&terminator)) {
+    } else if (const auto *conditional = std::get_if<ConditionalBranch>(&terminator)) {
         if (conditional->condition.type != Type::I1 ||
             !operand_available(function, definitions, dominators, block_index,
                                block.instructions.size(), conditional->condition))
@@ -299,7 +273,7 @@ bool collect_instruction_definitions(const Function &function,
             if (!instruction.result)
                 continue;
             if (!define_value(function, definitions, *instruction.result,
-                              instruction.type, {block_index, instruction_index}))
+                              instruction.result_type, {block_index, instruction_index}))
                 return report_error(diagnostics, function,
                                     "指令结果身份无效或重复定义");
         }
@@ -324,21 +298,21 @@ bool add_edge(const Function &function, ControlFlowGraph &graph,
     return true;
 }
 
-// 包括不可达块在内，每个块的身份、终结指令和跳转目标都合法才能使用这张图。
+// 包括不可达块在内，每个块的终结指令和跳转目标都合法才能使用这张图。
 bool build_cfg(const Function &function, ControlFlowGraph &graph,
                std::ostream &diagnostics) {
     for (std::size_t block_index = 0; block_index < function.blocks.size();
          ++block_index) {
         const auto &block = function.blocks[block_index];
-        if (block.id != BlockId{function.id, block_index} || !block.terminator)
+        if (!block.terminator)
             return report_error(diagnostics, function,
-                                "基本块身份无效或缺少终结指令");
+                                "基本块缺少终结指令");
         if (const auto *branch = std::get_if<Branch>(&*block.terminator)) {
             if (!add_edge(function, graph, block_index, branch->target))
                 return report_error(diagnostics, function,
                                     "br 的跳转目标无效或指向入口块");
         } else if (const auto *conditional =
-                       std::get_if<CondBranch>(&*block.terminator)) {
+                       std::get_if<ConditionalBranch>(&*block.terminator)) {
             if (!add_edge(function, graph, block_index, conditional->when_true) ||
                 !add_edge(function, graph, block_index, conditional->when_false))
                 return report_error(diagnostics, function,
@@ -402,22 +376,12 @@ DominatorTable analyze_dominance(const ControlFlowGraph &graph) {
     return dominators;
 }
 
-// 检查 ABI 的签名与存储信息是否匹配，并验证按值聚合存储能算出有限布局。
+// 检查 ABI 签名，并验证聚合返回存储能算出有限布局。
 bool check_abi(LayoutService &layouts, const Function &function,
                std::ostream &diagnostics) {
     const auto &abi = function.abi;
     if (!valid_function_abi(abi))
         return report_error(diagnostics, function, "函数 ABI 形状无效");
-    for (const auto &parameter : abi.parameters) {
-        if (!parameter.by_value_storage)
-            continue;
-        try {
-            (void)layouts.layout(*parameter.by_value_storage);
-        } catch (const std::logic_error &) {
-            return report_error(diagnostics, function,
-                                "按值聚合形参布局无效");
-        }
-    }
     if (abi.result_storage) {
         try {
             (void)layouts.layout(*abi.result_storage);
@@ -461,8 +425,7 @@ bool check_function(const Module &module, LayoutService &layouts, const Function
     return true;
 }
 
-// 检查模块类型表中的命名结构体：字段已经定义，
-// 并且按同一布局服务能算出有限且不溢出的目标布局。
+// 检查命名结构体是否能算出有限且不溢出的目标布局。
 // 名称与登记顺序由 Module::add_named_type 保证，这里不重复校验。
 bool check_named_types(const Module &module, LayoutService &layouts,
                        std::ostream &diagnostics) {
@@ -480,14 +443,9 @@ bool check_named_types(const Module &module, LayoutService &layouts,
 
 } // namespace
 
-// 先检查目标配置和函数表，再逐个检查函数；发现第一个错误就返回 false。
+// 检查类型和函数表，再逐个检查函数；发现第一个错误就返回 false。
 // 这里只检查自有模型，生成的 LLVM 文本仍需由外部 LLVM 工具验证。
 bool check_module(const Module &module, std::ostream &diagnostics) {
-    if (module.target_triple != rv32_triple ||
-        module.data_layout != rv32_data_layout) {
-        diagnostics << "IR 内部错误：目标配置必须为固定 RV32IM/ILP32 布局\n";
-        return false;
-    }
     LayoutService layouts(module);
     if (!check_named_types(module, layouts, diagnostics))
         return false;

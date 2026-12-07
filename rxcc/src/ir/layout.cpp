@@ -97,10 +97,10 @@ Layout scalar_layout(Type storage_type) {
     switch (storage_type) {
         case Type::I1:
         case Type::I8:
-            return {1, 1, {}};
+            return {1, 1};
         case Type::I32:
         case Type::Ptr:
-            return {4, 4, {}};
+            return {4, 4};
         case Type::Void:
             break;
     }
@@ -123,10 +123,10 @@ Layout LayoutService::layout(const StorageType &type) {
                 type.length > std::numeric_limits<uint32_t>::max() / element.size)
                 throw std::logic_error("数组大小超出目标 32 位范围");
             return {static_cast<uint32_t>(element.size * type.length),
-                    element.align, {}};
+                     element.alignment};
         }
         case StorageType::Kind::Vec:
-            return {12, 4, {0, 4, 8}}; // 固定的 { ptr, i32, i32 } 头。
+            return {12, 4}; // 固定的 { ptr, i32, i32 } 头。
         case StorageType::Kind::Struct:
             return struct_layout(type.struct_index);
     }
@@ -138,8 +138,6 @@ const Layout &LayoutService::struct_layout(std::size_t index) {
     if (const auto found = structures_.find(index); found != structures_.end())
         return found->second;
     const auto &named = module_.named_type(index);
-    if (!named.defined)
-        throw std::logic_error("命名结构体尚未完成字段定义");
     if (!visiting_.insert(index).second)
         throw std::logic_error("命名结构体布局存在按值递归环");
     struct VisitGuard {
@@ -149,16 +147,14 @@ const Layout &LayoutService::struct_layout(std::size_t index) {
     } guard{visiting_, index};
 
     Layout result;
-    result.field_offsets.reserve(named.fields.size());
     uint64_t end = 0;
     for (const auto &field : named.fields) {
         const auto field_layout = layout(field);
-        const uint32_t offset = align_up(end, field_layout.align);
-        result.field_offsets.push_back(offset);
+        const uint32_t offset = align_up(end, field_layout.alignment);
         end = static_cast<uint64_t>(offset) + field_layout.size;
-        result.align = std::max(result.align, field_layout.align);
+        result.alignment = std::max(result.alignment, field_layout.alignment);
     }
-    result.size = align_up(end, result.align);
+    result.size = align_up(end, result.alignment);
     return structures_.emplace(index, std::move(result)).first->second;
 }
 

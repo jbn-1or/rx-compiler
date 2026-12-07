@@ -50,25 +50,18 @@ void instruction(std::ostream &output, const Module &module,
     // 有结果的指令先打印 SSA 名字，再打印指令本身。
     if (instruction.result)
         output << "%v_" << instruction.result->index << " = ";
-    // alloca：打印存储类型和对齐。
-    if (const auto *allocation = std::get_if<Alloca>(&instruction.operation)) {
-        output << "alloca "
-               << storage_type_text(allocation->storage_type, module)
-               << ", align " << allocation->alignment << '\n';
-    // getelementptr：打印显式源存储类型、基址和全部 i32 下标。
-    } else if (const auto *gep =
+    // getelementptr：首下标固定为 0，第二个下标选择字段或元素。
+    if (const auto *gep =
                    std::get_if<GetElementPtr>(&instruction.operation)) {
         output << "getelementptr "
                << storage_type_text(gep->source_type, module) << ", ";
         operand(output, gep->base);
-        for (const auto &index : gep->indices) {
-            output << ", ";
-            operand(output, index);
-        }
+        output << ", i32 0, ";
+        operand(output, gep->member_index);
         output << '\n';
     // load：打印读取类型、地址和对齐。
     } else if (const auto *load = std::get_if<Load>(&instruction.operation)) {
-        output << "load " << type_name(load->storage_type) << ", ";
+        output << "load " << type_name(instruction.result_type) << ", ";
         operand(output, load->address);
         output << ", align " << load->alignment << '\n';
     // store：打印写入值、目标地址和对齐。
@@ -101,12 +94,12 @@ void instruction(std::ostream &output, const Module &module,
     } else if (const auto *extension = std::get_if<ZExt>(&instruction.operation)) {
         output << "zext ";
         operand(output, extension->value);
-        output << " to " << type_name(extension->target_type) << '\n';
+        output << " to " << type_name(instruction.result_type) << '\n';
     // trunc：把较宽整数截断成较窄整数。
     } else if (const auto *truncation = std::get_if<Trunc>(&instruction.operation)) {
         output << "trunc ";
         operand(output, truncation->value);
-        output << " to " << type_name(truncation->target_type) << '\n';
+        output << " to " << type_name(instruction.result_type) << '\n';
     // call：打印返回类型、被调函数名和实参列表。
     } else {
         const auto &call = std::get<Call>(instruction.operation);
@@ -131,8 +124,8 @@ std::string module_text(const Module &module) {
     std::ostringstream output;
     output.imbue(std::locale::classic());
     output.exceptions(std::ios::badbit | std::ios::failbit);
-    output << "target datalayout = \"" << module.data_layout << "\"\n"
-        << "target triple = \"" << module.target_triple << "\"\n\n";
+    output << "target datalayout = \"" << rv32_data_layout << "\"\n"
+        << "target triple = \"" << rv32_triple << "\"\n\n";
     // 先输出模块登记的命名结构体类型，再输出函数；字段顺序与声明顺序一致。
     for (const auto &type : module.named_types()) {
         output << '%' << type.name << " = type ";
@@ -164,7 +157,7 @@ std::string module_text(const Module &module) {
                 output << ", ";
             // 函数声明只打印参数类型，函数定义还要打印参数名，供函数体引用。
             if (function.is_declaration())
-                output << type_name(abi.parameters[parameter_index].type);
+                output << type_name(abi.parameters[parameter_index]);
             else
                 operand(output, function.argument(parameter_index));
         }
@@ -176,12 +169,15 @@ std::string module_text(const Module &module) {
         }
         output << " {\n";
         // 每个块都打印标签，包括唯一的入口块；先打印普通指令，最后打印终结指令。
-        for (const auto &block : function.blocks) {
-            output << "bb_" << block.id.index << ":\n";
+        for (std::size_t block_index = 0; block_index < function.blocks.size(); ++block_index) {
+            const auto &block = function.blocks[block_index];
+            output << "bb_" << block_index << ":\n";
             // 入口分配只在第一个块开头输出，不属于任何普通指令位置。
-            if (block.id.index == 0)
+            if (block_index == 0)
                 for (const auto &allocation : function.entry_allocas)
-                    instruction(output, module, allocation);
+                    output << "  %v_" << allocation.result.index << " = alloca "
+                           << storage_type_text(allocation.storage_type, module)
+                           << ", align " << allocation.alignment << '\n';
             for (const auto &operation : block.instructions)
                 instruction(output, module, operation);
             const auto &terminator = *block.terminator;
@@ -198,7 +194,7 @@ std::string module_text(const Module &module) {
                            std::get_if<Branch>(&terminator)) {
                 output << "  br label %bb_" << branch->target.index;
             } else {
-                const auto &conditional = std::get<CondBranch>(terminator);
+                const auto &conditional = std::get<ConditionalBranch>(terminator);
                 output << "  br ";
                 operand(output, conditional.condition);
                 output << ", label %bb_" << conditional.when_true.index

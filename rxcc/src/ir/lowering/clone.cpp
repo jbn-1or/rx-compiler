@@ -28,17 +28,17 @@ void GenerationContext::emit_clone_into(const ir::Operand &destination,
         case SemanticType::Kind::Bool:
         case SemanticType::Kind::Reference:
             // 标量和 bool 复制值；引用只复制地址，目标继续共享。
-            copy_value(destination, source, type);
+            store_value(load_value(source, type), destination);
             return;
         case SemanticType::Kind::Box: {
             const auto &inner_type = *type.inner;
             const auto inner_layout =
-                layouts_.layout(ir::storage_type_of(inner_type));
+                layout_service.layout(ir::storage_type_of(inner_type));
             // 先读取原 Box 保存的指针，再申请一份新的内容存储。
             const auto box_pointer = load_value(source, ir::Type::Ptr);
-            const auto allocated = emit_alloc(
+            const auto allocated = allocate_heap_storage(
                 ir::Operand::constant(ir::Type::I32, inner_layout.size),
-                ir::Operand::constant(ir::Type::I32, inner_layout.align));
+                ir::Operand::constant(ir::Type::I32, inner_layout.alignment));
             emit_clone_member(allocated, box_pointer, inner_type);
             // 新 Box 保存独立分配地址，原 Box 的拥有关系不受影响。
             store_value(allocated, destination);
@@ -65,7 +65,7 @@ void GenerationContext::emit_clone_into(const ir::Operand &destination,
             const auto done_block = function.add_block();
             const auto is_empty =
                 builder.compare(ir::Comparison::Equal, length, zero);
-            builder.cond_branch(is_empty, empty_block, copy_block);
+            builder.conditional_branch(is_empty, empty_block, copy_block);
 
             // 空 Vec 不申请零字节缓冲区，数据指针保持 null、容量为 0。
             builder.set_insert_point(empty_block);
@@ -76,13 +76,13 @@ void GenerationContext::emit_clone_into(const ir::Operand &destination,
             // 非空时申请恰好能容纳活动元素的新缓冲区，再逐元素克隆。
             builder.set_insert_point(copy_block);
             const auto element_layout =
-                layouts_.layout(ir::storage_type_of(element_type));
+                layout_service.layout(ir::storage_type_of(element_type));
             const auto bytes = builder.binary(
                 ir::BinaryOp::Multiply, length,
                 ir::Operand::constant(ir::Type::I32, element_layout.size));
-            const auto new_data = emit_alloc(
+            const auto new_data = allocate_heap_storage(
                 bytes,
-                ir::Operand::constant(ir::Type::I32, element_layout.align));
+                ir::Operand::constant(ir::Type::I32, element_layout.alignment));
             const auto loop = begin_runtime_loop(length);
             const auto source_address = vec_element_address(data, element_type, loop.index);
             const auto destination_address =

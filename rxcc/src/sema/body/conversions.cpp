@@ -9,33 +9,24 @@
 namespace rx {
 namespace {
 
-// 根据源类型、源 place 权限和目标类型生成唯一的一条调整路径。
-// can_coerce 与固定使用位置共用这个函数，避免兼容性判断和发射路径出现两套算法。
-std::optional<CoercionPlan> build_coercion_plan(
+// 检查转换是否合法；成功时返回需要读取的指针层数。
+std::optional<std::size_t> count_pointer_loads(
     const SemanticType &from, const PlaceAccessInformation &place,
     const SemanticType &to) {
-    CoercionPlan plan;
-    plan.source_type = from;
-    plan.target_type = to;
-
     // Never 路径不产生值，可以适配任意目标；生成端会在调整前看到结束路径。
     if (from.is_never())
-        return plan;
+        return 0;
 
     const bool target_is_mut =
         to.kind == SemanticType::Kind::Reference && to.is_mut;
-    plan.target_is_mut = target_is_mut;
 
     // 可变重借用不能跨过共享访问；必须先于同类型判断。
     if (target_is_mut && place.crossed_shared)
         return std::nullopt;
 
-    // 同类型直接保持；同类型 &mut T 在这个使用位置按重借用处理。
-    if (from.same_type(to)) {
-        plan.reborrow = from.kind == SemanticType::Kind::Reference &&
-                        from.is_mut;
-        return plan;
-    }
+    // 同类型保持地址；同类型 &mut T 的重借用无需指令。
+    if (from.same_type(to))
+        return 0;
 
     // 只有引用到引用才可能发生强制转换。
     if (from.kind != SemanticType::Kind::Reference ||
@@ -49,28 +40,20 @@ std::optional<CoercionPlan> build_coercion_plan(
     // 从源引用的内部类型开始逐层内置解引用，直到与目标内部类型完全相等。
     // 每一步只记录“读取该层指针”，不记录或复制最终目标中保存的值。
     const SemanticType *current = from.inner.get();
-    for (;;) {
-        if (current->same_type(*to.inner))
-            return plan;
-
+    std::size_t pointer_load_count = 0;
+    while (!current->same_type(*to.inner)) {
         if (current->kind == SemanticType::Kind::Reference) {
             // 可变目标不能经过共享引用；共享目标允许。
             if (target_is_mut && !current->is_mut)
                 return std::nullopt;
-            plan.steps.push_back({CoercionStepKind::Reference});
-            current = current->inner.get();
-            continue;
+        } else if (current->kind != SemanticType::Kind::Box) {
+            // 其他类型不产生隐式解引用。
+            return std::nullopt;
         }
-
-        if (current->kind == SemanticType::Kind::Box) {
-            plan.steps.push_back({CoercionStepKind::Box});
-            current = current->inner.get();
-            continue;
-        }
-
-        // Vec、数组、整数、结构体等都不产生隐式解引用/切片转换。
-        return std::nullopt;
+        ++pointer_load_count;
+        current = current->inner.get();
     }
+    return pointer_load_count;
 }
 
 } // namespace
@@ -127,7 +110,7 @@ bool BodyChecker::can_coerce(const SemanticType &from,
                              const PlaceAccessInformation &place,
                              const SemanticType &to) const {
     assert(!from.is_error() && !to.is_error());
-    return build_coercion_plan(from, place, to).has_value();
+    return count_pointer_loads(from, place, to).has_value();
 }
 
 // 表达式结果、固定目标、位置 → 是否兼容；不兼容时报诊断；转换本身不改写结果类型。
@@ -157,8 +140,8 @@ bool BodyChecker::require_coercion(const UseSite *site,
                                    const SemanticType &to, Span at) {
     if (from.type.is_error() || to.is_error())
         return false;
-    auto plan = build_coercion_plan(from.type, from.place, to);
-    if (!plan) {
+    const auto pointer_load_count = count_pointer_loads(from.type, from.place, to);
+    if (!pointer_load_count) {
         if (from.place.crossed_shared && from.type.same_type(to))
             diagnostics_.error(
                 at, "cannot mutably reborrow through shared access");
@@ -168,8 +151,7 @@ bool BodyChecker::require_coercion(const UseSite *site,
         return false;
     }
     if (site)
-        analyzer_.result_.coercion_plans.insert_or_assign(*site,
-                                                          std::move(*plan));
+        analyzer_.result_.pointer_load_counts.insert_or_assign(*site, *pointer_load_count);
     return true;
 }
 

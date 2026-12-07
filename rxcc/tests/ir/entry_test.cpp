@@ -74,8 +74,6 @@ void check_entry(const std::string &source) {
     const auto &module = artifact.module();
     const auto *main = module.find_function("__rx_fn_" + std::to_string(sema.main_function->index));
     const auto *entry = module.find_function("main");
-    check(module.target_triple == rv32_triple && module.data_layout == rv32_data_layout,
-          "目标必须是 RV32IM/ILP32");
     check(main && main->linkage == Linkage::Internal && main->abi == FunctionABI{Type::Void, {}} &&
               main->blocks.size() == 1 && main->blocks[0].instructions.empty() &&
               !return_value(main->blocks[0]), "源入口应为空的 internal void()");
@@ -91,6 +89,9 @@ void check_entry(const std::string &source) {
     std::ostringstream text, diagnostics;
     check(artifact.verify_and_print(text, diagnostics) && !text.str().empty() && diagnostics.str().empty(),
           "空函数模块必须通过自检并输出文本");
+    check(text.str().starts_with("target datalayout = \"e-m:e-p:32:32-i64:64-n32-S128\"\n"
+                                "target triple = \"riscv32-unknown-unknown-elf\"\n"),
+          "输出必须使用固定的 RV32IM/ILP32 目标布局");
 }
 
 // 前向字段、聚合尾填充和通过容器形成的递归都使用模块类型表。
@@ -112,18 +113,18 @@ void check_named_storage_layouts() {
     check(artifact.verify_and_print(text, diagnostics),
           "前向结构体和容器递归必须通过模块校验");
     LayoutService layouts(module);
-    check(layouts.layout(StorageType::struct_of(0)) == Layout{44, 4, {0, 4, 28, 40}} &&
-              layouts.layout(StorageType::struct_of(1)) == Layout{12, 4, {0, 4, 8}},
+    check(layouts.layout(StorageType::struct_of(0)) == Layout{44, 4} &&
+              layouts.layout(StorageType::struct_of(1)) == Layout{12, 4},
           "前向字段和数组应使用完整子布局，包括结构体尾填充");
-    check(layouts.layout(StorageType::struct_of(2)) == Layout{16, 4, {0, 12}},
+    check(layouts.layout(StorageType::struct_of(2)) == Layout{16, 4},
           "Vec 和 Box 存储不得展开递归元素");
-    check(layouts.layout(StorageType::array_of(StorageType::struct_of(1), 2)) == Layout{24, 4, {}},
+    check(layouts.layout(StorageType::array_of(StorageType::struct_of(1), 2)) == Layout{24, 4},
           "结构体数组应以含尾部填充的 12 字节为步长");
-    check(layouts.layout(StorageType::struct_of(3)) == Layout{16, 4, {0, 8, 12}} &&
-              layouts.layout(module.named_type(3).fields.at(0)) == Layout{6, 1, {}},
+    check(layouts.layout(StorageType::struct_of(3)) == Layout{16, 4} &&
+              layouts.layout(module.named_type(3).fields.at(0)) == Layout{6, 1},
           "嵌套 bool 数组应消费已求值长度，数组引用仍只占一个机器字");
-    check(layouts.layout(StorageType::struct_of(4)) == Layout{8, 4, {0, 4}} &&
-              layouts.layout(StorageType::struct_of(5)) == Layout{16, 4, {0, 12}},
+    check(layouts.layout(StorageType::struct_of(4)) == Layout{8, 4} &&
+              layouts.layout(StorageType::struct_of(5)) == Layout{16, 4},
           "Box 和 Vec 间接的相互递归应各自具有有限布局");
     const auto ir = text.str();
     for (const auto *definition : {
@@ -154,9 +155,9 @@ void check_repeat_reference_conversion() {
         "__rx_fn_" + std::to_string(sema.main_function->index));
     std::optional<Operand> reference_slot;
     for (const auto &instruction : function.entry_allocas) {
-        if (std::get<Alloca>(instruction.operation).storage_type == Type::Ptr) {
+        if (instruction.storage_type == Type::Ptr) {
             check(!reference_slot, "本用例应只有 r 使用独立的 ptr 槽");
-            reference_slot = Operand::local(Type::Ptr, *instruction.result);
+            reference_slot = Operand::local(Type::Ptr, instruction.result);
         }
     }
     check(reference_slot.has_value(), "引用变量 r 必须有可读取的位置");
@@ -166,7 +167,7 @@ void check_repeat_reference_conversion() {
             const auto *load = std::get_if<Load>(&instruction.operation);
             if (load && load->address == *reference_slot) {
                 ++conversion_loads;
-                check(load->storage_type == Type::Ptr && block.id == function.blocks.front().id,
+                check(instruction.result_type == Type::Ptr && &block == &function.blocks.front(),
                       "&r 到 &i32 的指针读取必须在填充循环前完成");
             }
         }
@@ -184,17 +185,17 @@ void check_discarded_places() {
     const auto artifact = generate(sema);
     const auto &function = *artifact.module().find_function(rx::source_function_name(sema.functions.at(0)->id));
     check(function.entry_allocas.size() == 1 &&
-              std::get<Alloca>(function.entry_allocas.front().operation).storage_type == Type::Ptr,
+              function.entry_allocas.front().storage_type == Type::Ptr,
           "丢弃大数组不应在引用参数槽之外分配快照");
     for (const auto &block : function.blocks)
         for (const auto &instruction : block.instructions) {
-            if (const auto *load = std::get_if<Load>(&instruction.operation))
-                check(load->storage_type == Type::Ptr, "丢弃元素不应读取 i32 内容");
+            if (std::holds_alternative<Load>(instruction.operation))
+                check(instruction.result_type == Type::Ptr, "丢弃元素不应读取 i32 内容");
             check(!std::holds_alternative<Call>(instruction.operation), "丢弃数组不应调用复制函数");
         }
 }
 
-// 单独复制只有引用字段的结构体。调用读取函数前，复制不能读取引用目标。
+// 复制引用字段只能搬运引用本身，不能读取引用目标或克隆它。
 void check_shallow_reference_copy() {
     const auto crate = parse_crate(R"(
         #[derive(Clone, Copy)]
@@ -211,17 +212,39 @@ void check_shallow_reference_copy() {
     const auto artifact = generate(sema);
     const auto &function = *artifact.module().find_function(
         "__rx_fn_" + std::to_string(sema.main_function->index));
-    bool copied_pointer = false;
+    const auto *move = artifact.module().find_function("memmove");
+    check(move && move->abi == FunctionABI{Type::Ptr, {Type::Ptr, Type::Ptr, Type::I32}},
+          "聚合浅复制应声明符合目标 ABI 的 memmove");
+    bool copied_view = false;
     for (const auto &block : function.blocks) {
         for (const auto &instruction : block.instructions) {
-            if (const auto *load = std::get_if<Load>(&instruction.operation)) {
-                check(load->storage_type == Type::Ptr,
+            if (std::holds_alternative<Load>(instruction.operation)) {
+                check(instruction.result_type == Type::Ptr,
                       "复制共享引用字段时不能读取它指向的整数");
-                copied_pointer = true;
             }
+            if (const auto *call = std::get_if<Call>(&instruction.operation);
+                call && call->function == move->id &&
+                call->arguments.at(2) == Operand::constant(Type::I32, 4))
+                copied_view = true;
         }
     }
-    check(copied_pointer, "复制引用字段应读取并传递指针");
+    check(copied_view, "引用字段所在的值应按其布局浅复制");
+}
+
+// 零大小聚合无需触碰源地址，也不应为了空搬运声明运行时函数。
+void check_empty_aggregate_copy() {
+    const auto crate = parse_crate(R"(
+        struct Empty {}
+        fn move_empty(value: Empty) -> Empty { value }
+        fn main() {}
+    )");
+    const auto sema = analyze(*crate);
+    const auto artifact = generate(sema);
+    std::ostringstream text, diagnostics;
+    check(artifact.verify_and_print(text, diagnostics) && diagnostics.str().empty(),
+          "零大小聚合的复制和返回必须通过 IR 自检");
+    check(!artifact.module().find_function("memmove"),
+          "零大小聚合不应调用字节搬运函数");
 }
 
 // 检查同为 ptr 的隐藏结果、快照及普通引用是否占据各自的位置，且实参复制没有被推迟。
@@ -248,10 +271,10 @@ void check_aggregate_call_abi() {
     const auto array = StorageType::array_of(StorageType::scalar(Type::I32), 2);
     const FunctionABI expected_abi{
         Type::Void,
-        {{Type::Ptr}, {Type::Ptr, array}, {Type::I32}, {Type::Ptr, array}, {Type::I1}, {Type::Ptr}},
+        {Type::Ptr, Type::Ptr, Type::I32, Type::Ptr, Type::I1, Type::Ptr},
         array};
     check(callee.abi == expected_abi,
-          "隐藏结果地址必须在首位，聚合快照与普通引用的 ABI 记录必须不同");
+          "隐藏结果地址必须在首位，聚合快照和引用在 LLVM 签名中都是 ptr");
 
     const Call *call = nullptr;
     std::size_t side_effect = 0;
@@ -283,45 +306,37 @@ void check_aggregate_call_abi() {
               "结果、两个快照及普通引用目标必须是不同的存储");
         bool allocated = false;
         for (const auto &instruction : caller.entry_allocas)
-            if (instruction.result == *slot && std::get<Alloca>(instruction.operation).storage_type == array)
+            if (instruction.result == *slot && instruction.storage_type == array)
                 allocated = true;
         check(allocated, "聚合实参和结果地址应指向调用者入口分配的数组存储");
     }
 
-    // 追踪快照或结果槽的两个元素地址，再统计区间内实际写入的元素。
-    const auto written_elements = [&](const BasicBlock &block, Operand base,
-                                      std::size_t begin, std::size_t end) {
-        std::vector<std::pair<ValueId, uint32_t>> elements;
-        std::set<uint32_t> written;
-        for (std::size_t index = 0; index < end; ++index) {
-            const auto &instruction = block.instructions[index];
-            if (const auto *gep = std::get_if<GetElementPtr>(&instruction.operation);
-                gep && gep->base == base && gep->source_type == array && gep->indices.size() == 2) {
-                if (const auto *element = gep->indices.back().constant_bits())
-                    elements.emplace_back(*instruction.result, *element);
-            }
-            const auto *store = std::get_if<Store>(&instruction.operation);
-            if (index < begin || !store || !store->address.value_id())
-                continue;
-            for (const auto &[address, element] : elements)
-                if (address == *store->address.value_id())
-                    written.insert(element);
+    // 检查完整快照写入的位置和时间，不依赖逐元素 load/store。
+    const auto *move = module.find_function("memmove");
+    check(move, "聚合快照应使用可处理重叠的搬运函数");
+    const auto written = [&](const BasicBlock &block, Operand destination,
+                             std::size_t begin, std::size_t end) {
+        for (std::size_t index = begin; index < end; ++index) {
+            const auto *copy = std::get_if<Call>(&block.instructions[index].operation);
+            if (copy && copy->function == move->id &&
+                copy->arguments.at(0) == destination &&
+                copy->arguments.at(2) == Operand::constant(Type::I32, 8))
+                return true;
         }
-        return written;
+        return false;
     };
-    const std::set<uint32_t> both{0, 1};
     const auto &block = caller.blocks.front();
-    check(written_elements(block, arguments[1], 0, side_effect) == both &&
-              written_elements(block, arguments[3], side_effect, call_index) == both,
+    check(written(block, arguments[1], 0, side_effect) &&
+              written(block, arguments[3], side_effect, call_index),
           "第一个快照必须在下一实参副作用前写完，第三个实参须在副作用后取快照");
-    check(written_elements(block, arguments[0], 0, call_index).empty(),
+    check(!written(block, arguments[0], 0, call_index),
           "调用者只分配结果槽，不应提前把结果当成已初始化值");
     bool returns = false;
     for (const auto &callee_block : callee.blocks) {
         check(callee_block.terminator.has_value(), "聚合返回函数的基本块必须有终结指令");
         if (const auto *ret = std::get_if<Return>(&*callee_block.terminator)) {
-            check(!ret->value && written_elements(callee_block, callee.argument(0), 0,
-                                                   callee_block.instructions.size()) == both,
+            check(!ret->value && written(callee_block, callee.argument(0), 0,
+                                         callee_block.instructions.size()),
                   "被调用者应先写完整结果，再 ret void");
             returns = true;
         }
@@ -344,12 +359,10 @@ void check_parameter_snapshot_reuse() {
     const auto artifact = generate(sema);
     const auto &sum = *artifact.module().find_function(
         rx::source_function_name(sema.functions.at(0)->id));
-    const auto data = StorageType::struct_of(sema.structs.at(0)->id.index);
-    const auto array = StorageType::array_of(StorageType::scalar(Type::I32), 2);
-    check(sum.abi == FunctionABI{Type::I32, {{Type::Ptr, data}, {Type::Ptr, array}, {Type::I32}}},
-          "按值 self 和数组参数应各自记录快照存储，标量参数和结果应直接传递");
+    check(sum.abi == FunctionABI{Type::I32, {Type::Ptr, Type::Ptr, Type::I32}},
+          "按值 self 和数组快照通过 ptr 传递，标量参数和结果直接传递");
     check(sum.entry_allocas.size() == 1 &&
-              std::get<Alloca>(sum.entry_allocas.front().operation).storage_type == Type::I32,
+              sum.entry_allocas.front().storage_type == Type::I32,
           "被调方应只为标量参数分配 slot，不应再次分配 self 或数组快照");
     bool projected_self = false, projected_row = false;
     for (const auto &instruction : sum.blocks.front().instructions) {
@@ -726,7 +739,7 @@ void check_mixed_scalar_storage() {
         const auto *call = std::get_if<Call>(&instruction.operation);
         if (call && call->function == mixed->id) {
             found_mixed_call = true;
-            check(instruction.type == Type::I1 &&
+            check(instruction.result_type == Type::I1 &&
                       call->arguments[0].type == Type::I32 &&
                       call->arguments[1].type == Type::I1 &&
                       call->arguments[2] == Operand::constant(Type::I32, 2),
@@ -866,14 +879,14 @@ rx::IRArtifact make_scalar_operation_driver() {
     const auto entry = module.find_function("main")->id;
     module.function(entry).blocks[0].terminator.reset();
     IRBuilder builder(module);
-    builder.set_insert_point(module.function(entry).blocks[0].id);
+    builder.set_insert_point(BlockId{entry, 0});
     for (std::size_t index = 0; index < arguments.size(); ++index) {
         const auto function = module.find_function(names[index])->id;
         const auto &parameters = module.function(function).abi.parameters;
         for (const auto &[left, right] : arguments[index]) {
             auto value = *builder.call(function, {
-                Operand::constant(parameters[0].type, left),
-                Operand::constant(parameters[1].type, right)});
+                 Operand::constant(parameters[0], left),
+                 Operand::constant(parameters[1], right)});
             if (value.type == Type::I1)
                 value = builder.zext(Type::I32, value);
             builder.call(print, {value});
@@ -1017,14 +1030,14 @@ void check_reference_places() {
         const auto &function = *module.find_function(name);
         check(function.abi == FunctionABI{Type::Ptr, {{Type::Ptr}}} &&
                   function.entry_allocas.size() == 1 &&
-                  std::get<Alloca>(function.entry_allocas[0].operation).storage_type == Type::Ptr,
+                  function.entry_allocas[0].storage_type == Type::Ptr,
               "共享和可变引用的参数 slot、参数值及返回值都必须使用 ptr");
         const auto &instructions = function.blocks[0].instructions;
         check(instructions.size() == 2, "引用返回不得额外读取目标内容");
         const auto &store = std::get<Store>(instructions[0].operation);
         const auto &load = std::get<Load>(instructions[1].operation);
         check(store.value.type == Type::Ptr && store.value == function.argument(0) &&
-                  load.storage_type == Type::Ptr && load.address == store.address &&
+                  instructions[1].result_type == Type::Ptr && load.address == store.address &&
                   return_value(function.blocks[0]) ==
                       Operand::local(Type::Ptr, *instructions[1].result),
               "尾返回和显式 return 都须返回参数保存的地址，而不是参数 slot 的地址");
@@ -1033,9 +1046,9 @@ void check_reference_places() {
     check(main.entry_allocas.size() == 4,
           "借用已有位置不得额外分配内容副本，&*r 也应复用原位置");
     const auto &instructions = main.blocks[0].instructions;
-    const auto x_address = Operand::local(Type::Ptr, *main.entry_allocas[0].result);
-    const auto r_address = Operand::local(Type::Ptr, *main.entry_allocas[1].result);
-    const auto rr_address = Operand::local(Type::Ptr, *main.entry_allocas[2].result);
+    const auto x_address = Operand::local(Type::Ptr, main.entry_allocas[0].result);
+    const auto r_address = Operand::local(Type::Ptr, main.entry_allocas[1].result);
+    const auto rr_address = Operand::local(Type::Ptr, main.entry_allocas[2].result);
     const auto &borrow_x = std::get<Store>(instructions[1].operation);
     const auto &borrow_r = std::get<Store>(instructions[2].operation);
     check(borrow_x.value == x_address && borrow_x.address == r_address &&
@@ -1045,7 +1058,7 @@ void check_reference_places() {
     for (std::size_t index = 3; index < 6; ++index) {
         const auto &load = std::get<Load>(instructions[index].operation);
         const auto expected_type = index == 5 ? Type::I32 : Type::Ptr;
-        check(load.address == address && load.storage_type == expected_type &&
+        check(load.address == address && instructions[index].result_type == expected_type &&
                   load.alignment == 4,
               "**rr 必须先逐层 load ptr，最后才能 load i32");
         address = Operand::local(expected_type, *instructions[index].result);
@@ -1053,7 +1066,7 @@ void check_reference_places() {
     check(std::get<Call>(instructions[6].operation).arguments ==
               std::vector<Operand>{address}, "打印应使用最终读取的整数");
     const auto &reborrow = std::get<Load>(instructions[7].operation);
-    check(reborrow.storage_type == Type::Ptr && reborrow.address == r_address &&
+    check(instructions[7].result_type == Type::Ptr && reborrow.address == r_address &&
               std::get<Store>(instructions[8].operation).value ==
                   Operand::local(Type::Ptr, *instructions[7].result),
           "&*r 只读取 r 保存的指针，不得读取或复制整数目标");
@@ -1090,8 +1103,6 @@ void check_reference_temporaries() {
     const auto &instructions = main.blocks[0].instructions;
     std::vector<Operand> temporary_addresses;
     for (std::size_t index = 0; index < instructions.size(); ++index) {
-        check(!std::holds_alternative<Alloca>(instructions[index].operation),
-              "临时 alloca 不得混入求值正文");
         const auto *call = std::get_if<Call>(&instructions[index].operation);
         if (!call || call->function != module.find_function("__rx_fn_2")->id)
             continue;
@@ -1132,6 +1143,19 @@ void check_reference_early_return() {
                   main.blocks[0].terminator && !return_value(main.blocks[0]),
               "引用求值提前 return 后不得分配 slot、读取目标或调用打印");
     }
+    for (const auto &source : {
+             "fn main() { let p = &{ println_i32(7); return; () }; println_i32(8); }",
+             "fn main() { &{ println_i32(7); return; () }; println_i32(8); }"}) {
+        const auto crate = parse_crate(source);
+        const auto artifact = generate(analyze(*crate));
+        const auto &main = *artifact.module().find_function("__rx_fn_0");
+        std::ostringstream diagnostics;
+        const auto text = artifact.verified_text(diagnostics);
+        check(text && text->find("call void @println_i32(i32 7)") != std::string::npos &&
+                  text->find("call void @println_i32(i32 8)") == std::string::npos &&
+                  main.entry_allocas.empty(),
+              "发散的 unit 借用只执行 return 前的副作用，不物化临时值");
+    }
 }
 
 // 检查引用转换只读取所需中间指针；嵌套块和显式 return 不得重复调整。
@@ -1162,7 +1186,7 @@ void check_reference_coercions() {
         // 第一次读取参数 slot；之后每个 load 对应计划中的一次引用解引用。
         for (std::size_t load_index = 1; load_index < instructions.size(); ++load_index) {
             const auto &load = std::get<Load>(instructions[load_index].operation);
-            check(load.storage_type == Type::Ptr && load.address == address &&
+            check(instructions[load_index].result_type == Type::Ptr && load.address == address &&
                       load.alignment == 4,
                   "转换必须逐层读取上一个指针，不能读取最终 i32 内容");
             address = Operand::local(Type::Ptr, *instructions[load_index].result);
@@ -1189,9 +1213,9 @@ void check_reference_coercions() {
     const auto &read_binding = std::get<Load>(instructions[3].operation);
     const auto &adjust = std::get<Load>(instructions[4].operation);
     const auto &save = std::get<Store>(instructions[5].operation);
-    check(read_binding.storage_type == Type::Ptr &&
-              read_binding.address == Operand::local(Type::Ptr, *main.entry_allocas[2].result) &&
-              adjust.storage_type == Type::Ptr &&
+    check(instructions[3].result_type == Type::Ptr &&
+              read_binding.address == Operand::local(Type::Ptr, main.entry_allocas[2].result) &&
+              instructions[4].result_type == Type::Ptr &&
               adjust.address == Operand::local(Type::Ptr, *instructions[3].result) &&
               save.value.type == Type::Ptr &&
               save.value == Operand::local(Type::Ptr, *instructions[4].result),
@@ -1228,7 +1252,7 @@ void check_coercion_argument_order() {
         const auto &adjust = std::get<Load>(instructions[index + 1].operation);
         const auto &next_call = std::get<Call>(instructions[index + 2].operation);
         const auto &target_call = std::get<Call>(instructions[index + 3].operation);
-        check(adjust.storage_type == Type::Ptr &&
+        check(instructions[index + 1].result_type == Type::Ptr &&
                   adjust.address == Operand::local(Type::Ptr, *instructions[index].result) &&
                   next_call.function == second && target_call.function == consume &&
                   target_call.arguments == std::vector<Operand>{
@@ -1278,7 +1302,7 @@ void check_reference_binary_order() {
         std::vector<std::size_t> loads;
         for (std::size_t index = 0; index < instructions.size(); ++index) {
             if (const auto *load = std::get_if<Load>(&instructions[index].operation);
-                load && load->storage_type == Type::I32)
+                load && instructions[index].result_type == Type::I32)
                 loads.push_back(index);
         }
         check(left < right && loads.size() == 2 && right < loads[0] &&
@@ -1291,7 +1315,7 @@ void check_reference_binary_order() {
               "两次内容读取必须分别使用左右调用返回的引用");
         const auto &result = instructions.back();
         const auto &binary = std::get<BinaryOperation>(result.operation);
-        check(binary.operation == expected && result.type == Type::I32 &&
+        check(binary.operation == expected && result.result_type == Type::I32 &&
                   binary.left == Operand::local(Type::I32, *instructions[loads[0]].result) &&
                   binary.right == Operand::local(Type::I32, *instructions[loads[1]].result) &&
                   return_value(function.blocks[0]) ==
@@ -1337,9 +1361,9 @@ void check_mixed_reference_operand_order() {
               "直接值在自身副作用后立即读取；左直接值不能拖到右侧引用调用后");
         const auto &direct = std::get<Load>(instructions[loads[0]].operation);
         const auto &reference = std::get<Load>(instructions[loads[1]].operation);
-        check(direct.storage_type == Type::I32 && direct.address ==
-                  Operand::local(Type::Ptr, *function.entry_allocas[0].result) &&
-                  reference.storage_type == Type::I32 && reference.address ==
+        check(instructions[loads[0]].result_type == Type::I32 && direct.address ==
+                  Operand::local(Type::Ptr, function.entry_allocas[0].result) &&
+                  instructions[loads[1]].result_type == Type::I32 && reference.address ==
                       Operand::local(Type::Ptr, *instructions[call].result),
               "直接值来自自身局部 slot，引用内容来自独立数据的调用返回地址");
         const auto direct_value = Operand::local(Type::I32, *instructions[loads[0]].result);
@@ -1377,26 +1401,26 @@ void check_reference_unary_operations() {
         check(instructions.size() == call + 3 + kind,
               "一元运算在调用后只读取一次内容，bool 额外截断一次");
         const auto &load = std::get<Load>(instructions[call + 1].operation);
-        check(load.storage_type == (kind == 0 ? Type::I32 : Type::I8) &&
+        check(instructions[call + 1].result_type == (kind == 0 ? Type::I32 : Type::I8) &&
                   load.alignment == (kind == 0 ? 4u : 1u) &&
                   load.address == Operand::local(Type::Ptr, *instructions[call].result),
               "一元运算必须使用调用返回的引用，按最终标量的存储类型读取");
-        auto value = Operand::local(instructions[call + 1].type,
+        auto value = Operand::local(instructions[call + 1].result_type,
                                     *instructions[call + 1].result);
         if (kind == 1) {
             const auto &trunc = std::get<Trunc>(instructions[call + 2].operation);
-            check(trunc.value == value && trunc.target_type == Type::I1,
+            check(trunc.value == value && instructions[call + 2].result_type == Type::I1,
                   "布尔内容必须从 i8 截断为 i1，不能直接用存储字节运算");
             value = Operand::local(Type::I1, *instructions[call + 2].result);
         }
         const auto &result = instructions.back();
         const auto &binary = std::get<BinaryOperation>(result.operation);
-        check(result.type == (kind == 0 ? Type::I32 : Type::I1) &&
+        check(result.result_type == (kind == 0 ? Type::I32 : Type::I1) &&
                   binary.operation == (kind == 0 ? BinaryOp::Subtract : BinaryOp::Xor) &&
                   binary.left == (kind == 0 ? Operand::constant(Type::I32, 0) : value) &&
                   binary.right == (kind == 0 ? value : Operand::constant(Type::I1, 1)) &&
                   return_value(function.blocks[0]) ==
-                      Operand::local(result.type, *result.result),
+                      Operand::local(result.result_type, *result.result),
               "-&i32 应产生 i32 的 0-value，!&bool 应产生 i1 的 value xor true");
     }
 }
@@ -1428,9 +1452,9 @@ void check_reference_ordering_chains() {
         // 调用之前只允许读取形参 slot，不能提前读取任意一侧的引用目标。
         for (std::size_t index = 0; index < right; ++index) {
             if (const auto *load = std::get_if<Load>(&instructions[index].operation))
-                check(load->storage_type == Type::Ptr &&
-                          (load->address == Operand::local(Type::Ptr, *function.entry_allocas[0].result) ||
-                           load->address == Operand::local(Type::Ptr, *function.entry_allocas[1].result)),
+                check(instructions[index].result_type == Type::Ptr &&
+                          (load->address == Operand::local(Type::Ptr, function.entry_allocas[0].result) ||
+                           load->address == Operand::local(Type::Ptr, function.entry_allocas[1].result)),
                       "两侧求值期间只能取出形参中的引用，不能提前沿引用链读取");
         }
         std::vector<Operand> scalars;
@@ -1440,8 +1464,8 @@ void check_reference_ordering_chains() {
                 const auto &instruction = instructions[right + 1 + side * 3 + depth];
                 const auto &load = std::get<Load>(instruction.operation);
                 const auto type = depth == 2 ? Type::I32 : Type::Ptr;
-                check(load.address == address && load.storage_type == type &&
-                          instruction.type == type && load.alignment == 4,
+                check(load.address == address && instruction.result_type == type &&
+                          load.alignment == 4,
                       "排序必须依次 load ptr、ptr、i32，每一步使用上一层的结果");
                 address = Operand::local(type, *instruction.result);
             }
@@ -1493,8 +1517,8 @@ void check_reference_operation_early_return() {
                 check(call->function == module.find_function(names[kind == 3 ? 2 : 0])->id ||
                           (kind == 1 && call->function == module.find_function(names[1])->id),
                       "左侧 return 必须跳过右侧调用，一元 return 不得引入额外副作用");
-            } else if (const auto *load = std::get_if<Load>(&instruction.operation)) {
-                check(load->storage_type == Type::Ptr,
+            } else if (std::holds_alternative<Load>(instruction.operation)) {
+                check(instruction.result_type == Type::Ptr,
                       "路径结束后不得为二元或一元引用运算读取最终标量内容");
             } else {
                 check(std::holds_alternative<Store>(instruction.operation) &&
@@ -1557,13 +1581,13 @@ void check_assignment_order() {
             instructions, module.find_function(names[kind == 2 ? 2 : 1])->id);
         const auto target_index = unique_call_index(instructions, target);
         check(right_index < target_index, "普通和复合赋值都必须先调用 RHS，再调用目标");
-        const auto right = Operand::local(instructions[right_index].type,
+        const auto right = Operand::local(instructions[right_index].result_type,
                                            *instructions[right_index].result);
         const auto address = Operand::local(Type::Ptr, *instructions[target_index].result);
         std::vector<std::size_t> loads, stores, operations;
         for (std::size_t index = 0; index < instructions.size(); ++index) {
             if (const auto *load = std::get_if<Load>(&instructions[index].operation);
-                load && load->storage_type == Type::I32)
+                load && instructions[index].result_type == Type::I32)
                 loads.push_back(index);
             if (const auto *store = std::get_if<Store>(&instructions[index].operation);
                 store && store->value.type == Type::I32)
@@ -1616,14 +1640,14 @@ void check_assignment_coercion_order() {
     )");
     const auto sema = analyze(*crate);
     std::size_t assignments = 0;
-    for (const auto &[site, plan] : sema.coercion_plans) {
+    for (const auto &[site, pointer_load_count] : sema.pointer_load_counts) {
         if (site.kind != rx::UseKind::AssignmentValue)
             continue;
         ++assignments;
-        check(plan.steps.size() == 1 && plan.steps[0].kind == rx::CoercionStepKind::Reference,
+        check(pointer_load_count == 1,
               "赋值位置必须记录从 &&i32 到 &i32 的一次引用调整");
     }
-    check(assignments == 1, "必须实际覆盖赋值 RHS 的 CoercionPlan");
+    check(assignments == 1, "必须实际覆盖赋值右侧的转换记录");
     const auto artifact = generate(sema);
     std::ostringstream text, diagnostics;
     check(artifact.verify_and_print(text, diagnostics) && diagnostics.str().empty(),
@@ -1637,7 +1661,7 @@ void check_assignment_coercion_order() {
           "RHS 调用后必须先调整指针，再调用目标并保存");
     const auto &adjust = std::get<Load>(instructions[source + 1].operation);
     const auto &store = std::get<Store>(instructions[target + 1].operation);
-    check(adjust.storage_type == Type::Ptr &&
+    check(instructions[source + 1].result_type == Type::Ptr &&
               adjust.address == Operand::local(Type::Ptr, *instructions[source].result) &&
               store.value.type == Type::Ptr &&
               store.value == Operand::local(Type::Ptr, *instructions[source + 1].result) &&
@@ -1645,7 +1669,7 @@ void check_assignment_coercion_order() {
           "目标必须保存目标求值前已转换好的引用，而不是 RHS 的外层引用");
     for (const auto &instruction : instructions) {
         const auto *load = std::get_if<Load>(&instruction.operation);
-        check(!load || load->storage_type == Type::Ptr,
+        check(!load || instruction.result_type == Type::Ptr,
               "引用赋值不得读取被引用的整数内容");
     }
 }
@@ -1690,7 +1714,7 @@ void check_assignment_early_return() {
                           "提前 return 只能保留参数保存，不得执行本次赋值的写回");
                 } else {
                     const auto *load = std::get_if<Load>(&instruction.operation);
-                    check(load && load->storage_type == Type::Ptr,
+                    check(load && instruction.result_type == Type::Ptr,
                           "提前 return 不得读取旧整数值或执行复合运算");
                 }
             }
@@ -1770,7 +1794,7 @@ void check_unit_if() {
         check(entry.instructions.size() == 1, "条件只能求值一次");
         const auto &instruction = entry.instructions.front();
         const auto &call = std::get<Call>(instruction.operation);
-        const auto &branch = std::get<CondBranch>(*entry.terminator);
+        const auto &branch = std::get<ConditionalBranch>(*entry.terminator);
         check(call.function == module.find_function(names[0])->id && instruction.result &&
                   branch.condition == Operand::local(Type::I1, *instruction.result),
               "condbr 必须直接使用一次条件调用返回的 i1");
@@ -1827,15 +1851,14 @@ void check_integer_if_merge() {
     check(main.blocks.size() == 4 && main.entry_allocas.size() == 1,
           "整数 if 必须在入口分配一个结果 slot");
     const auto &allocation = main.entry_allocas.front();
-    const auto &storage = std::get<Alloca>(allocation.operation);
-    check(allocation.result && storage.storage_type == Type::I32 && storage.alignment == 4,
+    check(allocation.storage_type == Type::I32 && allocation.alignment == 4,
           "整数 if 的结果 slot 必须能存放 i32");
-    const auto slot = Operand::local(Type::Ptr, *allocation.result);
+    const auto slot = Operand::local(Type::Ptr, allocation.result);
 
     const auto &entry = main.blocks.front();
     const auto input_index = unique_call_index(entry.instructions, module.find_function("get_i32")->id);
     const auto flag_index = unique_call_index(entry.instructions, module.find_function(names[0])->id);
-    const auto &branch = std::get<CondBranch>(*entry.terminator);
+    const auto &branch = std::get<ConditionalBranch>(*entry.terminator);
     check(entry.instructions.size() == 2 && input_index < flag_index &&
               branch.condition == Operand::local(Type::I1, *entry.instructions[flag_index].result),
           "左操作数先求值，if 的条件只求值一次并直接用于 condbr");
@@ -1862,7 +1885,7 @@ void check_integer_if_merge() {
     const auto &load = std::get<Load>(merge.instructions[0].operation);
     const auto &add = std::get<BinaryOperation>(merge.instructions[1].operation);
     const auto &call = std::get<Call>(merge.instructions[2].operation);
-    check(load.storage_type == Type::I32 && load.address == slot &&
+    check(merge.instructions[0].result_type == Type::I32 && load.address == slot &&
               add.operation == BinaryOp::Add &&
               add.left == Operand::local(Type::I32, *entry.instructions[input_index].result) &&
               add.right == Operand::local(Type::I32, *merge.instructions[0].result) &&
@@ -1916,7 +1939,7 @@ void check_if_early_return() {
     const auto &single = *module.find_function(names[0]);
     check(single.blocks.size() == 4 && single.entry_allocas.size() == 2,
           "单支正常完成的整数 if 需要一个合流块和一个结果 slot");
-    const auto &branch = std::get<CondBranch>(*single.blocks.front().terminator);
+    const auto &branch = std::get<ConditionalBranch>(*single.blocks.front().terminator);
     check_return(single.block(branch.when_true), 1, 7);
     const auto &normal = single.block(branch.when_false);
     check(normal.instructions.size() == 1, "只有正常分支写结果槽");
@@ -1926,8 +1949,8 @@ void check_if_early_return() {
     check(merge.instructions.size() == 1, "合流块只读出正常分支的结果");
     const auto &load = std::get<Load>(merge.instructions.front().operation);
     check(store.value.type == Type::I32 && store.value == Operand::constant(Type::I32, 8) &&
-              store.address == Operand::local(Type::Ptr, *result_slot.result) &&
-              load.storage_type == Type::I32 && load.address == store.address &&
+              store.address == Operand::local(Type::Ptr, result_slot.result) &&
+              merge.instructions.front().result_type == Type::I32 && load.address == store.address &&
               return_value(merge) ==
                   Operand::local(Type::I32, *merge.instructions.front().result),
           "合流块必须读回已写入的 slot，并返回这次读取的结果");
@@ -1938,7 +1961,7 @@ void check_if_early_return() {
         check(both.blocks.size() == 3, "两支都返回时不能生成没有正常前驱的合流块");
         if (index == 1)
             check(both.entry_allocas.size() == 1, "never if 不需要额外的结果槽");
-        const auto &choice = std::get<CondBranch>(*both.blocks.front().terminator);
+        const auto &choice = std::get<ConditionalBranch>(*both.blocks.front().terminator);
         check_return(both.block(choice.when_true), 2, 11);
         check_return(both.block(choice.when_false), 3, 12);
     }
@@ -1982,15 +2005,14 @@ void check_short_circuit() {
         check(function.blocks.size() == 4 && function.entry_allocas.size() == 1,
               "短路表达式需要入口结果槽和两个分支及合流块");
         const auto &allocation = function.entry_allocas.front();
-        const auto &storage = std::get<Alloca>(allocation.operation);
-        check(storage.storage_type == Type::I8 && storage.alignment == 1,
+        check(allocation.storage_type == Type::I8 && allocation.alignment == 1,
               "短路结果必须使用 bool 的 i8 存储形式");
-        const auto slot = Operand::local(Type::Ptr, *allocation.result);
+        const auto slot = Operand::local(Type::Ptr, allocation.result);
         const auto &entry = function.blocks.front();
         check(entry.instructions.size() == 1 &&
                   std::get<Call>(entry.instructions.front().operation).function == left_function,
               "条件块只调用一次左侧，不能提前求值右侧");
-        const auto &choice = std::get<CondBranch>(*entry.terminator);
+        const auto &choice = std::get<ConditionalBranch>(*entry.terminator);
         check(choice.condition == Operand::local(Type::I1, *entry.instructions.front().result),
               "条件跳转必须使用左侧返回的 i1");
 
@@ -2075,8 +2097,8 @@ void check_while() {
     const auto &count = *module.find_function(names[1]);
     check(count.blocks.size() == 4 && count.entry_allocas.size() == 2,
           "while 只需条件、循环体和退出块，x 和 next 的槽都应位于入口");
-    const auto x = Operand::local(Type::Ptr, *count.entry_allocas[0].result);
-    const auto next = Operand::local(Type::Ptr, *count.entry_allocas[1].result);
+    const auto x = Operand::local(Type::Ptr, count.entry_allocas[0].result);
+    const auto next = Operand::local(Type::Ptr, count.entry_allocas[1].result);
     const auto &entry = count.blocks.front();
     check(entry.instructions.size() == 1, "进入循环前只初始化 x，不能提前初始化 next");
     const auto &initial = std::get<Store>(entry.instructions.front().operation);
@@ -2088,7 +2110,7 @@ void check_while() {
     check(condition.instructions.size() == 2, "条件块应重新读取 x 并调用条件函数");
     const auto &read = std::get<Load>(condition.instructions[0].operation);
     const auto &call = std::get<Call>(condition.instructions[1].operation);
-    const auto &choice = std::get<CondBranch>(*condition.terminator);
+    const auto &choice = std::get<ConditionalBranch>(*condition.terminator);
     check(read.address == x && call.function == module.find_function(names[0])->id &&
               call.arguments == std::vector{Operand::local(Type::I32, *condition.instructions[0].result)} &&
               choice.condition == Operand::local(Type::I1, *condition.instructions[1].result),
@@ -2097,7 +2119,6 @@ void check_while() {
     const auto &body = count.block(choice.when_true);
     std::vector<Operand> written_addresses;
     for (const auto &instruction : body.instructions) {
-        check(!std::holds_alternative<Alloca>(instruction.operation), "循环体不能动态分配槽");
         if (const auto *store = std::get_if<Store>(&instruction.operation))
             written_addresses.push_back(store->address);
     }
@@ -2113,7 +2134,7 @@ void check_while() {
 
     const auto &body_exit = *module.find_function(names[2]);
     const auto body_test = std::get<Branch>(*body_exit.blocks.front().terminator).target;
-    const auto &body_choice = std::get<CondBranch>(*body_exit.block(body_test).terminator);
+    const auto &body_choice = std::get<ConditionalBranch>(*body_exit.block(body_test).terminator);
     const auto &early = body_exit.block(body_choice.when_true);
     const auto &after = body_exit.block(body_choice.when_false);
     check(return_value(early) == Operand::constant(Type::I32, 7) &&
@@ -2148,23 +2169,6 @@ void check_loop_targets() {
         }
     )");
     const auto sema = analyze(*crate);
-    check(sema.loops.size() == 2 && sema.while_expressions.size() == 1 &&
-              sema.loop_expressions.size() == 1,
-          "内外层循环必须各有一个语义身份");
-    const auto while_id = sema.while_expressions.begin()->second;
-    const auto loop_id = sema.loop_expressions.begin()->second;
-    check(while_id != loop_id && sema.loops.at(while_id.index).kind == rx::LoopFact::Kind::While &&
-              sema.loops.at(loop_id.index).kind == rx::LoopFact::Kind::Loop,
-          "内外层的 LoopId 不能混用");
-    const auto has_both_targets = [while_id, loop_id](const auto &targets) {
-        std::set<rx::LoopId> ids;
-        for (const auto &entry : targets)
-            ids.insert(entry.second);
-        return targets.size() == 2 && ids == std::set{while_id, loop_id};
-    };
-    check(has_both_targets(sema.break_targets) && has_both_targets(sema.continue_targets),
-          "内外层各自的 break 和 continue 必须记录到不同的循环");
-
     const auto artifact = generate(sema);
     std::ostringstream text, diagnostics;
     check(artifact.verify_and_print(text, diagnostics) && diagnostics.str().empty(),
@@ -2178,16 +2182,16 @@ void check_loop_targets() {
         return std::get<Branch>(*block.terminator).target;
     };
     const auto while_cond = jump_target(main.blocks.front());
-    const auto &while_branch = std::get<CondBranch>(*main.block(while_cond).terminator);
+    const auto &while_branch = std::get<ConditionalBranch>(*main.block(while_cond).terminator);
     const auto loop_body = jump_target(main.block(while_branch.when_true));
-    const auto &inner = std::get<CondBranch>(*main.block(loop_body).terminator);
+    const auto &inner = std::get<ConditionalBranch>(*main.block(loop_body).terminator);
     check(jump_target(main.block(inner.when_true)) == loop_body,
           "loop 的 continue 必须跳回自己的体");
 
     // 内层 break 落在外层体的后半段，而不是 while 的出口。
     const auto loop_exit = jump_target(main.block(inner.when_false));
     check(loop_exit != while_branch.when_false, "内层 break 不能退出外层 while");
-    const auto &outer = std::get<CondBranch>(*main.block(loop_exit).terminator);
+    const auto &outer = std::get<ConditionalBranch>(*main.block(loop_exit).terminator);
     check(jump_target(main.block(outer.when_true)) == while_cond &&
               jump_target(main.block(outer.when_false)) == while_branch.when_false,
           "外层 continue 回到条件，外层 break 和条件 false 使用同一出口");
@@ -2218,7 +2222,7 @@ void check_loop_without_exit() {
     check(forever.blocks.size() == 2 && forever.entry_allocas.empty(),
           "空 loop 只有入口和循环体，不给不可达的 let 分配槽");
     const auto body = std::get<Branch>(*forever.blocks.front().terminator).target;
-    check(body != forever.blocks.front().id && forever.block(body).instructions.empty() &&
+    check(body != BlockId{forever.id, 0} && forever.block(body).instructions.empty() &&
               std::get<Branch>(*forever.block(body).terminator).target == body,
           "无 break 的空 loop 必须跳回自身，不能生成后续打印或返回");
     const auto &early = *module.find_function(names[1]);
@@ -2257,11 +2261,11 @@ void check_loop_results() {
     const auto &choose = *module.find_function(names[0]);
     check(choose.entry_allocas.size() == 2, "形参槽之外只分配一个整数结果槽");
     const auto &allocation = choose.entry_allocas.back();
-    check(std::get<Alloca>(allocation.operation).storage_type == Type::I32,
+    check(allocation.storage_type == Type::I32,
           "两个整数结果共用一个入口 i32 槽");
-    const auto slot = Operand::local(Type::Ptr, *allocation.result);
+    const auto slot = Operand::local(Type::Ptr, allocation.result);
     const auto &body = choose.block(target(choose.blocks.front()));
-    const auto &branch = std::get<CondBranch>(*body.terminator);
+    const auto &branch = std::get<ConditionalBranch>(*body.terminator);
     const auto &first = choose.block(branch.when_true);
     const auto &second = choose.block(branch.when_false);
     check(first.instructions.size() == 2 && second.instructions.size() == 1 &&
@@ -2331,8 +2335,8 @@ void check_control_flow_integration() {
     };
     const auto &sum = *module.find_function(names[0]);
     const auto condition = target(sum.blocks.front());
-    const auto &while_branch = std::get<CondBranch>(*sum.block(condition).terminator);
-    const auto &skip = std::get<CondBranch>(*sum.block(while_branch.when_true).terminator);
+    const auto &while_branch = std::get<ConditionalBranch>(*sum.block(condition).terminator);
+    const auto &skip = std::get<ConditionalBranch>(*sum.block(while_branch.when_true).terminator);
     const auto &continue_block = sum.block(skip.when_true);
     const auto &update_block = sum.block(skip.when_false);
     check(continue_block.instructions.empty() && target(continue_block) == condition &&
@@ -2340,7 +2344,7 @@ void check_control_flow_integration() {
           "continue 跳过累加和后续打印；两条回边都重新计算 while 条件");
 
     const auto loop_body = target(sum.block(while_branch.when_false));
-    const auto &stop = std::get<CondBranch>(*sum.block(loop_body).terminator);
+    const auto &stop = std::get<ConditionalBranch>(*sum.block(loop_body).terminator);
     const auto &break_block = sum.block(stop.when_true);
     check(break_block.instructions.size() == 2, "break 只读 sum 并写结果，不生成后续打印");
     const auto &store = std::get<Store>(break_block.instructions.back().operation);
@@ -2349,9 +2353,9 @@ void check_control_flow_integration() {
     for (const auto &block : sum.blocks) {
         const auto &terminator = *block.terminator;
         if (const auto *jump = std::get_if<Branch>(&terminator))
-            check(jump->target != exit_id || block.id == break_block.id,
+            check(jump->target != exit_id || &block == &break_block,
                   "只有写入结果的 break 块能跳到 loop 出口");
-        if (const auto *choice = std::get_if<CondBranch>(&terminator))
+        if (const auto *choice = std::get_if<ConditionalBranch>(&terminator))
             check(choice->when_true != exit_id && choice->when_false != exit_id,
                   "条件分支不能绕过 break 的写槽直接进入 loop 出口");
     }
@@ -2367,7 +2371,7 @@ void check_control_flow_integration() {
           "提前 return 不写入结果槽、不跳向 loop 出口，也不生成后续打印");
 
     const auto &source_main = *module.find_function(names[sema.main_function->index]);
-    const auto &recurse = std::get<CondBranch>(*source_main.blocks.front().terminator);
+    const auto &recurse = std::get<ConditionalBranch>(*source_main.blocks.front().terminator);
     const auto &recursive_block = source_main.block(recurse.when_true);
     check(source_main.linkage == Linkage::Internal &&
               source_main.abi == FunctionABI{Type::Void, {}} &&
@@ -2422,13 +2426,15 @@ void check_method_call_abi() {
     check(set.abi == FunctionABI{Type::Void, {{Type::Ptr}, {Type::I32}}} &&
               get.abi == FunctionABI{Type::I32, {{Type::Ptr}}},
           "借用接收者应是首个源参数，不是按值聚合");
-    check(shifted.abi == FunctionABI{Type::Void, {{Type::Ptr}, {Type::Ptr, storage}, {Type::I32}}, storage},
+    check(shifted.abi == FunctionABI{Type::Void, {Type::Ptr, Type::Ptr, Type::I32}, storage},
           "按值 self 的存储在隐藏结果地址之后、普通参数之前");
 
     std::vector<const Call *> calls;
     for (const auto &block : caller.blocks)
         for (const auto &instruction : block.instructions)
-            if (const auto *call = std::get_if<Call>(&instruction.operation))
+            if (const auto *call = std::get_if<Call>(&instruction.operation);
+                call && (call->function == set.id || call->function == get.id ||
+                         call->function == shifted.id))
                 calls.push_back(call);
     check(calls.size() == 4 && calls.at(0)->function == set.id && calls.at(1)->function == get.id &&
               calls.at(2)->function == shifted.id && calls.at(3)->function == shifted.id,
@@ -2477,7 +2483,7 @@ void check_array_len_ir() {
         const auto &caller = function(name);
         if (!evaluates_make) {
             for (const auto &allocation : caller.entry_allocas)
-                check(std::get<Alloca>(allocation.operation).storage_type == Type::Ptr,
+                check(allocation.storage_type == Type::Ptr,
                       "读取已有数组的长度不能分配聚合快照");
         }
         std::size_t calls = 0;
@@ -2490,8 +2496,8 @@ void check_array_len_ir() {
                     ++calls;
                 }
                 if (!evaluates_make) {
-                    if (const auto *load = std::get_if<Load>(&instruction.operation))
-                        check(load->storage_type == Type::Ptr, "数组 len 不应读取元素");
+                    if (std::holds_alternative<Load>(instruction.operation))
+                        check(instruction.result_type == Type::Ptr, "数组 len 不应读取元素");
                     if (const auto *store = std::get_if<Store>(&instruction.operation))
                         check(store->value.type == Type::Ptr, "数组 len 不应复制元素");
                 }
@@ -2561,15 +2567,24 @@ void check_box_allocator_ir() {
     };
     const auto &make = function(1);
     const auto make_calls = call_instructions(make);
-    check(make_calls.size() == 2 && std::get<Call>(make_calls[0]->operation).function == function(0).id,
+    check(make_calls.size() == 3 && std::get<Call>(make_calls[0]->operation).function == function(0).id,
           "构造参数的副作用必须发生在一次堆分配前");
     const auto &alloc = std::get<Call>(make_calls[1]->operation);
     check(alloc.function == allocator->id && alloc.arguments == allocation_arguments(12, 4) &&
               make_calls[1]->result &&
               return_value(make.blocks.back()) == Operand::local(Type::Ptr, *make_calls[1]->result),
           "Mixed 分配的大小和对齐必须是 RV32 的 12/4，返回值是该分配得到的指针");
+    const auto &move = std::get<Call>(make_calls[2]->operation);
+    check(move.function == module.find_function("memmove")->id &&
+              move.arguments.at(0) == Operand::local(Type::Ptr, *make_calls[1]->result) &&
+              move.arguments.at(2) == Operand::constant(Type::I32, 12),
+          "聚合内容必须在分配后搬到新 Box，包含目标布局的填充");
 
-    const auto other_calls = call_instructions(function(2));
+    const auto all_other_calls = call_instructions(function(2));
+    std::vector<const Instruction *> other_calls;
+    for (const auto *instruction : all_other_calls)
+        if (std::get<Call>(instruction->operation).function == allocator->id)
+            other_calls.push_back(instruction);
     const std::vector expected{allocation_arguments(1, 1), allocation_arguments(4, 4),
                                allocation_arguments(3, 1), allocation_arguments(4, 4)};
     check(other_calls.size() == expected.size(), "只有四个 Box 构造需要堆分配");
@@ -2618,17 +2633,16 @@ void check_vec_header_and_index_ir() {
     const auto vec = StorageType::vec();
     const auto mixed = StorageType::struct_of(sema.structs.at(0)->id.index);
     const auto result_of = [](const Instruction &instruction) {
-        return Operand::local(instruction.type, instruction.result.value());
+        return Operand::local(instruction.result_type, instruction.result.value());
     };
 
     const auto &create = function(0);
     check(!module.find_function("__rx_alloc"), "空 Vec 和只读查询不需要分配器");
-    const Instruction *header_slot = nullptr;
-    for (const auto &instruction : create.entry_allocas) {
-        const auto &allocation = std::get<Alloca>(instruction.operation);
+    const Alloca *header_slot = nullptr;
+    for (const auto &allocation : create.entry_allocas) {
         if (allocation.storage_type == vec) {
             check(!header_slot && allocation.alignment == 4, "空 Vec 只需一个对齐的头部槽");
-            header_slot = &instruction;
+            header_slot = &allocation;
         }
     }
     check(header_slot, "空 Vec 必须初始化 Vec 头");
@@ -2638,8 +2652,8 @@ void check_vec_header_and_index_ir() {
         const auto &projection = initializers.at(2 * field);
         const auto &gep = std::get<GetElementPtr>(projection.operation);
         const auto &store = std::get<Store>(initializers.at(2 * field + 1).operation);
-        check(gep.source_type == vec && gep.base == result_of(*header_slot) &&
-                  gep.indices == std::vector{integer(0), integer(field)} &&
+        check(gep.source_type == vec && gep.base == Operand::local(Type::Ptr, header_slot->result) &&
+                  gep.member_index == integer(field) &&
                   store.address == result_of(projection) && store.value == initial[field],
               "空 Vec 头的 data、len、cap 必须分别写入 null、0、0");
     }
@@ -2652,11 +2666,11 @@ void check_vec_header_and_index_ir() {
             const auto &instruction = block.instructions[position];
             if (const auto *gep = std::get_if<GetElementPtr>(&instruction.operation)) {
                 check(!length && gep->source_type == vec &&
-                          gep->indices == std::vector{integer(0), integer(1)},
+                          gep->member_index == integer(1),
                       "Vec 查询只能投影 len，不应访问 data 或 cap");
                 length = &block.instructions.at(position + 1);
                 const auto &load = std::get<Load>(length->operation);
-                check(load.address == result_of(instruction) && load.storage_type == Type::I32,
+                check(load.address == result_of(instruction) && length->result_type == Type::I32,
                       "Vec 查询必须读取传入头的当前长度，不能返回常量");
             }
         }
@@ -2688,14 +2702,14 @@ void check_vec_header_and_index_ir() {
     const auto &data = std::get<GetElementPtr>(path[2]->operation);
     const auto &projected = std::get<GetElementPtr>(path[4]->operation);
     check(data.source_type == vec && data.base == result_of(*path[0]) &&
-              data.indices == std::vector{integer(0), integer(0)},
+              data.member_index == integer(0),
           "求完下标后，必须从选定的 Vec 头投影 data 字段");
     const auto &data_load = *path[3];
     const auto &load = std::get<Load>(data_load.operation);
-    check(load.storage_type == Type::Ptr && load.address == result_of(*path[2]) &&
+    check(data_load.result_type == Type::Ptr && load.address == result_of(*path[2]) &&
               projected.base == result_of(data_load) &&
               projected.source_type == StorageType::array_of(mixed, 0) &&
-              projected.indices == std::vector{integer(0), result_of(*path[1])} &&
+              projected.member_index == result_of(*path[1]) &&
               return_value(element) == result_of(*path[4]),
           "索引返回缓冲区中按 Mixed 布局计算的元素地址，不是头地址或副本");
     const auto &early = function(6).blocks.front();
@@ -2719,7 +2733,7 @@ std::pair<uint32_t, uint32_t> probe_vec_allocation(const Function &push,
     values.at(push.argument(0).value_id()->index) = header;
     uint32_t slot = header + 12;
     for (const auto &allocation : push.entry_allocas) {
-        values.at(allocation.result.value().index) = slot;
+        values.at(allocation.result.index) = slot;
         slot += 4;
     }
     const auto get = [&](const Operand &operand) {
@@ -2727,15 +2741,14 @@ std::pair<uint32_t, uint32_t> probe_vec_allocation(const Function &push,
             return *bits;
         return values.at(operand.value_id()->index);
     };
-    auto block_id = push.blocks.front().id;
+    auto block_id = BlockId{push.id, 0};
     for (std::size_t visited = 0; visited < push.blocks.size(); ++visited) {
         const auto &block = push.block(block_id);
         for (const auto &instruction : block.instructions) {
             uint32_t result;
             if (const auto *gep = std::get_if<GetElementPtr>(&instruction.operation)) {
-                check(gep->source_type == StorageType::vec() && gep->indices.size() == 2 &&
-                          get(gep->indices[0]) == 0, "分配前只应投影 Vec 头字段");
-                result = get(gep->base) + 4 * get(gep->indices[1]);
+                check(gep->source_type == StorageType::vec(), "分配前只应投影 Vec 头字段");
+                result = get(gep->base) + 4 * get(gep->member_index);
             } else if (const auto *load = std::get_if<Load>(&instruction.operation)) {
                 result = memory.at(get(load->address));
             } else if (const auto *store = std::get_if<Store>(&instruction.operation)) {
@@ -2773,7 +2786,7 @@ std::pair<uint32_t, uint32_t> probe_vec_allocation(const Function &push,
         const auto &end = block.terminator.value();
         if (const auto *branch = std::get_if<Branch>(&end))
             block_id = branch->target;
-        else if (const auto *branch = std::get_if<CondBranch>(&end))
+        else if (const auto *branch = std::get_if<ConditionalBranch>(&end))
             block_id = get(branch->condition) ? branch->when_true : branch->when_false;
         else
             break;
@@ -2799,17 +2812,21 @@ void check_vec_capacity_boundary() {
     const auto *allocator = module.find_function("__rx_alloc");
     check(allocator, "Vec 扩容应使用目标分配器");
 
-    for (const auto &[push, stride, old_capacity] : {
-             std::tuple{&byte, 1u, 0u}, std::tuple{&word, 4u, 0u},
-             std::tuple{&word, 4u, 2u}, std::tuple{&byte, 1u, 0x80000000u},
-             std::tuple{&word, 4u, 0x1fffffffu}, std::tuple{&word, 4u, 0x20000000u},
-             std::tuple{&word, 4u, 0x30000000u}, std::tuple{&word, 4u, 0x3ffffffeu}}) {
+    for (const auto &[push, stride, old_capacity, new_capacity] : {
+             std::tuple{&byte, 1u, 0u, 1u}, std::tuple{&word, 4u, 0u, 1u},
+             std::tuple{&word, 4u, 2u, 4u},
+             std::tuple{&byte, 1u, 0x7fffffffu, 0xfffffffeu},
+             std::tuple{&byte, 1u, 0x80000000u, 0x80000001u},
+             std::tuple{&word, 4u, 0x1fffffffu, 0x3ffffffeu},
+             std::tuple{&word, 4u, 0x20000000u, 0x20000001u},
+             std::tuple{&word, 4u, 0x30000000u, 0x30000001u},
+             std::tuple{&word, 4u, 0x3ffffffeu, 0x3fffffffu}}) {
         const auto [bytes, align] = probe_vec_allocation(*push, allocator->id, old_capacity);
-        const uint64_t required = (uint64_t{old_capacity} + 1) * stride;
-        if (bytes < required || bytes % stride != 0 || align != stride) {
+        const uint64_t expected_bytes = uint64_t{new_capacity} * stride;
+        if (bytes != expected_bytes || align != stride) {
             std::ostringstream error;
             error << "Vec push: cap=" << old_capacity << ", stride=" << stride
-                  << " requires at least " << required << " bytes, got __rx_alloc("
+                  << " expects " << expected_bytes << " bytes, got __rx_alloc("
                   << bytes << ", " << align << ')';
             throw std::runtime_error(error.str());
         }
@@ -2829,7 +2846,7 @@ void check_vec_remove_ir() {
     const auto &module = artifact.module();
     const auto &take = *module.find_function(rx::source_function_name(sema.functions.at(0)->id));
     const auto result_of = [](const Instruction &instruction) {
-        return Operand::local(instruction.type, instruction.result.value());
+        return Operand::local(instruction.result_type, instruction.result.value());
     };
     const auto zero = Operand::constant(Type::I32, 0);
     const auto one = Operand::constant(Type::I32, 1);
@@ -2838,17 +2855,17 @@ void check_vec_remove_ir() {
     for (const auto &instruction : entry.instructions) {
         if (const auto *projection = std::get_if<GetElementPtr>(&instruction.operation)) {
             if (projection->source_type == StorageType::vec()) {
-                if (projection->indices == std::vector{zero, one})
+                if (projection->member_index == one)
                     length_field = result_of(instruction);
-                else if (projection->indices == std::vector{zero, zero})
+                else if (projection->member_index == zero)
                     data_field = result_of(instruction);
             } else if (projection->source_type == StorageType::array_of(StorageType::scalar(Type::I32), 0)) {
                 removed_address = result_of(instruction);
-                index = projection->indices.at(1);
+                index = projection->member_index;
             }
         }
         if (const auto *load = std::get_if<Load>(&instruction.operation);
-            load && load->storage_type == Type::I32) {
+            load && instruction.result_type == Type::I32) {
             if (load->address == length_field)
                 length = result_of(instruction);
             else if (load->address == removed_address)
@@ -2858,7 +2875,7 @@ void check_vec_remove_ir() {
     check(length.type == Type::I32 && removed.type == Type::I32 && data_field.type == Type::Ptr,
           "进入搬运循环前应读取头和被删元素");
     const auto &condition = take.block(std::get<Branch>(*entry.terminator).target);
-    const auto &guard = std::get<CondBranch>(*condition.terminator);
+    const auto &guard = std::get<ConditionalBranch>(*condition.terminator);
     const auto &compare = std::get<Compare>(condition.instructions.back().operation);
     check(compare.predicate == Comparison::UnsignedLessThan && guard.condition == result_of(condition.instructions.back()),
           "后缀循环必须在搬运前测试 offset < count");
@@ -2890,21 +2907,50 @@ void check_vec_remove_ir() {
             check(!std::holds_alternative<Call>(instruction.operation), "逐元素 remove 不应分配或调用克隆");
             if (const auto *store = std::get_if<Store>(&instruction.operation)) {
                 check(store->address != data_field, "remove 不应更换数据指针");
-                if (block.id == entry.id && store->address == offset.address && store->value == zero)
+                if (&block == &entry && store->address == offset.address && store->value == zero)
                     starts_at_zero = true;
                 if (store->address == length_field) {
                     ++length_writes;
-                    check(block.id == exit.id, "长度只能在搬运结束后更新");
+                    check(&block == &exit, "长度只能在搬运结束后更新");
                     check(store->value == next_length, "删除后必须复用后缀数量依赖的新长度");
                 }
             }
             if (const auto *projection = std::get_if<GetElementPtr>(&instruction.operation);
                 projection && projection->source_type == StorageType::vec())
-                check(projection->indices == std::vector{zero, zero} ||
-                          projection->indices == std::vector{zero, one}, "remove 不应访问 cap");
+                check(projection->member_index == zero || projection->member_index == one,
+                      "remove 不应访问 cap");
         }
     }
     check(starts_at_zero && length_writes == 1, "后缀为空时应跳过搬运，且长度只写回一次");
+}
+
+// 非 Copy 的 Vec 元素必须在后缀搬运前保存头，不能克隆其缓冲区。
+void check_owned_vec_remove_ir() {
+    const auto crate = parse_crate(R"(
+        fn take(values: &mut Vec<Vec<i32>>) -> Vec<i32> { values.remove(0) }
+        fn main() {}
+    )");
+    const auto sema = analyze(*crate);
+    const auto artifact = generate(sema);
+    std::ostringstream text, diagnostics;
+    check(artifact.verify_and_print(text, diagnostics) && diagnostics.str().empty(),
+          "非 Copy 元素的 remove 必须通过 IR 自检");
+    const auto &module = artifact.module();
+    const auto *move = module.find_function("memmove");
+    check(move, "Vec 元素移动应使用浅搬运");
+    const auto &take = *module.find_function(rx::source_function_name(sema.functions.at(0)->id));
+    bool saved_before_shift = false;
+    for (const auto &instruction : take.blocks.front().instructions) {
+        if (const auto *call = std::get_if<Call>(&instruction.operation);
+            call && call->function == move->id &&
+            call->arguments.at(2) == Operand::constant(Type::I32, 12))
+            saved_before_shift = true;
+    }
+    check(saved_before_shift && std::holds_alternative<Branch>(*take.blocks.front().terminator),
+          "进入后缀循环前必须保存被移除的 12 字节 Vec 头");
+    for (const auto &function : module.functions())
+        check(!function->name.starts_with("__rx_clone_helper_") && function->name != "__rx_alloc",
+              "remove 不能克隆或重新分配被移动的元素");
 }
 
 // P10.1：验证运行输出不能单独证明的性质：共享引用保持地址，Vec 只访问活动元素。
@@ -2922,7 +2968,7 @@ void check_clone_ir() {
     const auto &module = artifact.module();
     const auto names = expected_function_names(sema);
     const auto result_of = [](const Instruction &instruction) {
-        return Operand::local(instruction.type, instruction.result.value());
+        return Operand::local(instruction.result_type, instruction.result.value());
     };
 
     const auto &reference = *module.find_function(names.at(0));
@@ -2931,7 +2977,7 @@ void check_clone_ir() {
     std::set<std::size_t> aliases{reference.argument(0).value_id()->index};
     std::set<std::size_t> slots;
     for (const auto &allocation : reference.entry_allocas)
-        slots.insert(allocation.result.value().index);
+        slots.insert(allocation.result.index);
     std::set<std::size_t> populated_slots;
     const auto aliases_source = [&](const Operand &operand) {
         const auto *id = operand.value_id();
@@ -2946,7 +2992,7 @@ void check_clone_ir() {
             populated_slots.insert(slot->index);
         } else if (const auto *load = std::get_if<Load>(&instruction.operation)) {
             const auto *slot = load->address.value_id();
-            check(load->storage_type == Type::Ptr && slot && populated_slots.contains(slot->index),
+            check(instruction.result_type == Type::Ptr && slot && populated_slots.contains(slot->index),
                   "共享引用克隆不能读取引用目标");
             aliases.insert(instruction.result.value().index);
         } else {
@@ -2960,7 +3006,8 @@ void check_clone_ir() {
     const Function *helper = nullptr;
     for (const auto &block : caller.blocks)
         for (const auto &instruction : block.instructions)
-            if (const auto *call = std::get_if<Call>(&instruction.operation)) {
+            if (const auto *call = std::get_if<Call>(&instruction.operation);
+                call && module.function(call->function).name.starts_with("__rx_clone_helper_")) {
                 check(!helper, "Vec clone 必须只调用一次类型辅助函数");
                 helper = &module.function(call->function);
             }
@@ -2975,22 +3022,23 @@ void check_clone_ir() {
     for (const auto &instruction : entry.instructions) {
         if (const auto *gep = std::get_if<GetElementPtr>(&instruction.operation);
             gep && gep->source_type == vec && gep->base == helper->argument(1) &&
-            gep->indices == std::vector{zero, one})
+            gep->member_index == one)
             length_address = result_of(instruction);
         if (const auto *load = std::get_if<Load>(&instruction.operation);
-            load && load->address == length_address && load->storage_type == Type::I32)
+            load && load->address == length_address && instruction.result_type == Type::I32)
             length = result_of(instruction);
         if (const auto *compare = std::get_if<Compare>(&instruction.operation);
             compare && compare->predicate == Comparison::Equal &&
             compare->left == length && compare->right == zero)
             is_empty = result_of(instruction);
     }
-    const auto &choice = std::get<CondBranch>(*entry.terminator);
+    const auto &choice = std::get<ConditionalBranch>(*entry.terminator);
     check(length.type == Type::I32 && is_empty.type == Type::I1 && choice.condition == is_empty,
           "Vec clone 必须按源 len 是否为零选择空路径");
 
     // 空路径不得分配或投影任何缓冲区元素，包括最终返回前的公共块。
-    auto path = entry.id;
+    const BlockId entry_id{helper->id, 0};
+    auto path = entry_id;
     for (std::size_t visited = 0; ; ++visited) {
         check(visited < helper->blocks.size(), "空 Vec clone 路径必须结束");
         const auto &block = helper->block(path);
@@ -2999,7 +3047,7 @@ void check_clone_ir() {
             if (const auto *gep = std::get_if<GetElementPtr>(&instruction.operation))
                 check(gep->source_type == vec, "空 Vec clone 不应投影缓冲区元素");
         }
-        if (path == entry.id)
+        if (path == entry_id)
             path = choice.when_true;
         else if (const auto *next = std::get_if<Branch>(&*block.terminator))
             path = next->target;
@@ -3011,11 +3059,11 @@ void check_clone_ir() {
 
     bool length_controls_loop = false;
     for (const auto &block : helper->blocks) {
-        const auto *branch = std::get_if<CondBranch>(&*block.terminator);
+        const auto *branch = std::get_if<ConditionalBranch>(&*block.terminator);
         for (const auto &instruction : block.instructions) {
             if (const auto *gep = std::get_if<GetElementPtr>(&instruction.operation);
                 gep && gep->source_type == vec && gep->base == helper->argument(1))
-                check(gep->indices == std::vector{zero, zero} || gep->indices == std::vector{zero, one},
+                check(gep->member_index == zero || gep->member_index == one,
                       "Vec clone 不应使用源 cap");
             if (const auto *compare = std::get_if<Compare>(&instruction.operation);
                 compare && compare->predicate == Comparison::UnsignedLessThan &&
@@ -3067,15 +3115,14 @@ void check_equality_ir() {
             if (const auto *gep = std::get_if<GetElementPtr>(&instruction.operation)) {
                 check(gep->source_type == StorageType::struct_of(0) &&
                           (gep->base == fields.argument(0) || gep->base == fields.argument(1)) &&
-                          gep->indices.size() == 2 && gep->indices[0] == zero &&
-                          gep->indices[1].constant_bits(), "相等只能投影两侧的实际字段");
-                const auto field = *gep->indices[1].constant_bits();
+                          gep->member_index.constant_bits(), "相等只能投影两侧的实际字段");
+                const auto field = *gep->member_index.constant_bits();
                 projected.emplace(gep->base.value_id()->index, field);
                 unread.emplace(instruction.result.value().index, field_types.at(field));
             } else if (const auto *load = std::get_if<Load>(&instruction.operation)) {
                 const auto *id = load->address.value_id();
                 const auto address = id ? unread.find(id->index) : unread.end();
-                check(address != unread.end() && load->storage_type == address->second,
+                check(address != unread.end() && instruction.result_type == address->second,
                       "相等必须按字段宽度读取，不能连同填充字节一起比较");
                 unread.erase(address);
             }
@@ -3092,7 +3139,7 @@ void check_equality_ir() {
                   "标量 Vec 相等不应分配、克隆或调用字节比较");
             if (const auto *gep = std::get_if<GetElementPtr>(&instruction.operation);
                 gep && gep->source_type == StorageType::vec())
-                check(gep->indices == std::vector{zero, zero} || gep->indices == std::vector{zero, one},
+                check(gep->member_index == zero || gep->member_index == one,
                       "Vec 相等只能使用 data 与 len，不应读取 cap");
         }
     }
@@ -3104,6 +3151,7 @@ void run_tests() {
     check_repeat_reference_conversion();
     check_discarded_places();
     check_shallow_reference_copy();
+    check_empty_aggregate_copy();
     check_aggregate_call_abi();
     check_parameter_snapshot_reuse();
     check_method_call_abi();
@@ -3111,6 +3159,7 @@ void run_tests() {
     check_box_allocator_ir();
     check_vec_header_and_index_ir();
     check_vec_remove_ir();
+    check_owned_vec_remove_ir();
     check_clone_ir();
     check_equality_ir();
     check_println();

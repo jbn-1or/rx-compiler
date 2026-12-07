@@ -31,11 +31,8 @@ ir::Operand GenerationContext::emit_equality_member(const ir::Operand &left,
                                                     const ir::Operand &right,
                                                     const SemanticType &type) {
     if (needs_equality_helper(type)) {
-        const auto result =
-            builder.call(request_helper(HelperKind::Equality, type), {left, right});
-        if (!result)
-            throw std::logic_error("相等辅助函数必须返回 i1");
-        return *result;
+        return builder.call(request_helper(HelperKind::Equality, type),
+                            {left, right}).value();
     }
     return builder.compare(ir::Comparison::Equal, load_value(left, type),
                            load_value(right, type));
@@ -43,7 +40,7 @@ ir::Operand GenerationContext::emit_equality_member(const ir::Operand &left,
 
 // 比较 left/right 地址中的 T，返回一次相等结果。
 // 结构体逐字段累加，数组按元素累加，Vec 先检查长度再比较活动元素。
-ir::Operand GenerationContext::emit_equality_into(const ir::Operand &left,
+ir::Operand GenerationContext::compare_stored_values(const ir::Operand &left,
                                                   const ir::Operand &right,
                                                   const SemanticType &type) {
     switch (type.kind) {
@@ -112,7 +109,7 @@ ir::Operand GenerationContext::emit_equality_into(const ir::Operand &left,
             auto &function = module.function(insertion->function);
             const auto elements_block = function.add_block();
             const auto done_block = function.add_block();
-            builder.cond_branch(lengths_equal, elements_block, done_block);
+            builder.conditional_branch(lengths_equal, elements_block, done_block);
 
             builder.set_insert_point(elements_block);
             const auto left_data =
@@ -148,41 +145,36 @@ void GenerationContext::accumulate_equality(
 }
 
 // 按普通左右顺序借用两个操作数；两侧都准备好后才生成一次比较。
-std::optional<EmitResult>
-GenerationContext::emit_equality(const BinaryExpression &expression,
-                                 LocalPlaces &locals) {
+EmitResult
+GenerationContext::emit_equality(const BinaryExpression &expression) {
     const auto &type = semantics.expressions.at(expression.left.get()).type;
     // 直接标量按值比较，不需要为借用在临时存储中再复制一份。
     if (type.kind == SemanticType::Kind::Int ||
         type.kind == SemanticType::Kind::Bool) {
-        auto left = emit_value(*expression.left, locals);
-        if (!left || path_ended(*left))
+        auto left = emit_value(*expression.left);
+        if (path_ended(left))
             return left;
-        auto right = emit_value(*expression.right, locals);
-        if (!right || path_ended(*right))
+        auto right = emit_value(*expression.right);
+        if (path_ended(right))
             return right;
         auto equal = builder.compare(
-            ir::Comparison::Equal, std::get<ir::Operand>(*left),
-            std::get<ir::Operand>(*right));
+            ir::Comparison::Equal, std::get<ir::Operand>(left),
+            std::get<ir::Operand>(right));
         if (expression.operation == BinaryOperator::NotEqual)
             equal = builder.binary(ir::BinaryOp::Xor, equal,
                                    boolean_constant(true));
         return EmitResult{equal};
     }
 
-    auto left = emit_borrowed_place(*expression.left, locals);
-    if (!left)
-        return std::nullopt;
-    if (path_ended(*left))
-        return EmitResult{NoContinuation{}};
-    auto right = emit_borrowed_place(*expression.right, locals);
-    if (!right)
-        return std::nullopt;
-    if (path_ended(*right))
-        return EmitResult{NoContinuation{}};
+    auto left = emit_borrowed_place(*expression.left);
+    if (path_ended(left))
+        return PathEnded{};
+    auto right = emit_borrowed_place(*expression.right);
+    if (path_ended(right))
+        return PathEnded{};
 
-    auto equal = emit_equality_member(std::get<Place>(*left).address,
-                                      std::get<Place>(*right).address, type);
+    auto equal = emit_equality_member(std::get<Place>(left).address,
+                                      std::get<Place>(right).address, type);
     // != 只对已经得到的相等结果取反一次，不重新求值两个操作数。
     if (expression.operation == BinaryOperator::NotEqual)
         equal = builder.binary(ir::BinaryOp::Xor, equal,

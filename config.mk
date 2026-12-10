@@ -11,13 +11,17 @@ REFERENCE_BUILD = CARGO_PROFILE_RELEASE_LTO=true cargo build --quiet --locked --
     --target riscv32im-unknown-none-elf &&
 endif
 
-# An unrestricted run includes IR; semantic and reference-only runs need no C runtime.
-BUILD_IR_RUNTIME = "$(CLANG)" --target=riscv32-unknown-elf -march=rv32im -mabi=ilp32 \
-    -mllvm -riscv-no-aliases -O2 -ffreestanding -S rxcc/runtime/runtime.c -o {runtime}
+# The RV32IM runtime assembly is committed so BUILD needs no RISC-V Clang; the
+# judge's C++ image has none, and its environment does not export CLANG.
+# Regenerate it with `make runtime` after editing rxcc/runtime/runtime.c.
+RUNTIME = rxcc/runtime/runtime.s
+# IR (and the judge's stage-less BUILD) needs the runtime; reference codegen and
+# optimization do not, so keep their historical empty file.
+NEEDS_RUNTIME = $(if $(STAGE),$(filter ir,$(STAGE)),ir)
 # The judge needs only the compiler; CI builds the CTest executables separately.
 BUILD = $(REFERENCE_BUILD) cmake -S rxcc -B rxcc/build -DCMAKE_BUILD_TYPE=Release && \
     cmake --build rxcc/build --target rxcc -j2 && \
-    $(if $(filter-out ir,$(STAGE)),: > {runtime},$(BUILD_IR_RUNTIME))
+    $(if $(NEEDS_RUNTIME),cp $(RUNTIME) {runtime},: > {runtime})
 
 # Required for semantic tests: exit 0 to accept {source}, 1 to reject it.
 SEMANTIC = ./rxcc/build/rxcc --stage semantic {source}

@@ -46,5 +46,6 @@ jobs:
 
       - name: Validate self-owned IR and RV32 behavior
         run: |
+          cmake --build rxcc/build -j2
           ctest --test-dir rxcc/build --output-on-failure
           python3 rxcc/tests/run_ir.py --reimu --official

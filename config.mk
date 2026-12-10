@@ -14,8 +14,9 @@ endif
 # An unrestricted run includes IR; semantic and reference-only runs need no C runtime.
 BUILD_IR_RUNTIME = "$(CLANG)" --target=riscv32-unknown-elf -march=rv32im -mabi=ilp32 \
     -mllvm -riscv-no-aliases -O2 -ffreestanding -S rxcc/runtime/runtime.c -o {runtime}
+# The judge needs only the compiler; CI builds the CTest executables separately.
 BUILD = $(REFERENCE_BUILD) cmake -S rxcc -B rxcc/build -DCMAKE_BUILD_TYPE=Release && \
-    cmake --build rxcc/build -j2 && \
+    cmake --build rxcc/build --target rxcc -j2 && \
     $(if $(filter-out ir,$(STAGE)),: > {runtime},$(BUILD_IR_RUNTIME))
 
 # Required for semantic tests: exit 0 to accept {source}, 1 to reject it.

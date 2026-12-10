@@ -66,7 +66,9 @@ target_link_libraries(rxcc_frontend PUBLIC rxcc_antlr_runtime Threads::Threads)
 
 # 本项目源码按 -Wall -Wextra 纪律维护；ANTLR 生成代码不在此列，关掉告警。
 target_compile_options(rxcc_frontend PRIVATE -Wall -Wextra)
-set_source_files_properties(${GENERATED_SOURCES} PROPERTIES COMPILE_OPTIONS "-w")
+# 生成的解析器在 Release 下使用 -O1，减少评测环境的冷构建时间。
+set_source_files_properties(${GENERATED_SOURCES} PROPERTIES
+  COMPILE_OPTIONS "-w;$<$<CONFIG:Release>:-O1>")
 
 # 自有 LLVM IR 子集、构建/检查/文本输出；不链接 LLVM 开发库。
 add_library(rxcc_ir STATIC

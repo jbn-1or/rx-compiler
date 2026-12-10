@@ -119,7 +119,7 @@ bool BodyChecker::require_coerce(const ExpressionResult &from,
     return require_coercion(nullptr, from, to, at);
 }
 
-// 只检查丢弃结果的 unit 上下文，不影响带固定目标的强制转换。
+// 检查无分号表达式语句的 unit 上下文：结果可转换为 unit，或整体发散。
 bool BodyChecker::require_unit_or_divergence(const ExpressionResult &from,
                                             Span at) {
     if (from.type.is_error())

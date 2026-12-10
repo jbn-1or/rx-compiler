@@ -107,10 +107,11 @@ ExpressionResult BodyChecker::check_while(const WhileExpression &expression) {
     // 循环体单独压入 while 帧，break/continue 才允许绑到本循环。
     loop_frames_.push_back(
         {LoopFrame::Kind::While, std::nullopt, {}});
-    // 先完整检查块，只有正常完成时才要求 unit，不对发散块的尾值强制转换。
-    const auto body = check_expression(*expression.body, nullptr);
+    // while 体必须与 unit 兼容；发散但带非 unit 尾表达式的块仍按尾类型检查。
+    const auto unit = SemanticType::unit();
+    const auto body = check_expression(*expression.body, &unit);
     loop_frames_.pop_back();
-    const bool body_ok = require_unit_or_divergence(body, expression.body->span);
+    const bool body_ok = require_coerce(body, unit, expression.body->span);
     // 条件或循环体任一不合法，整体记为 Error。
     if (condition.type.is_error() || !body_ok)
         return ExpressionResult::error();
@@ -128,12 +129,14 @@ ExpressionResult BodyChecker::check_loop(const LoopExpression &expression,
     // 压入帧，记录外层期望并收集 break 值。
     const auto target = expected ? std::optional(*expected) : std::nullopt;
     loop_frames_.push_back({LoopFrame::Kind::Loop, target, {}});
-    const auto body = check_expression(*expression.body, nullptr);
+    // loop 体同样必须与 unit 兼容；尾值只用于块类型，不参与 loop 结果推导。
+    const auto unit = SemanticType::unit();
+    const auto body = check_expression(*expression.body, &unit);
     // 检查期间可能压入嵌套循环导致扩容，先整体取走帧再出栈。
     LoopFrame frame = std::move(loop_frames_.back());
     loop_frames_.pop_back();
-    // 循环体尾值不参与结果推导；只有 break 操作数可以决定结果类型。
-    if (!require_unit_or_divergence(body, expression.body->span))
+    // 只有 break 操作数可以决定结果类型。
+    if (!require_coerce(body, unit, expression.body->span))
         return ExpressionResult::error();
     // 任意 break 值出错，整个 loop 记为 Error。
     if (std::any_of(frame.break_values.begin(), frame.break_values.end(),

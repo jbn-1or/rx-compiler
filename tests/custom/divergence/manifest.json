@@ -51,6 +51,6 @@
     "source": "rej-unreachable-loop-tail.rx",
     "stage": "semantic",
     "compilation_success": false,
-    "description": "A divergent loop body may have a non-unit tail, but an unreachable call in the tail must still satisfy its parameter types."
+    "description": "A loop body with an unreachable non-unit tail still has a non-unit block type and must be rejected."
   }
 ]

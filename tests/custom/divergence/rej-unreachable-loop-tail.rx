@@ -1,5 +1,3 @@
-fn id(value: i32) -> i32 { value }
-
 fn main() {
-    loop { loop {}; id(true) };
+    loop { loop {}; 42 };
 }

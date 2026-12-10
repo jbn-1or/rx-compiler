@@ -71,24 +71,15 @@ ir::Operand GenerationContext::compare_stored_values(const ir::Operand &left,
             return result;
         }
         case SemanticType::Kind::Array: {
-            // 用私有 i1 槽累计所有元素结果；大数组循环也不会按长度展开。
+            // 用私有 i1 槽跨循环累计所有元素结果。
             const auto result_slot = allocate_slot(ir::Type::I1);
             store_value(boolean_constant(true), result_slot);
-            if (type.length <= array_unroll_limit) {
-                for (uint64_t index = 0; index < type.length; ++index) {
-                    const auto element_index = ir::Operand::constant(ir::Type::I32, index);
-                    const auto left_address = member_address(left, type, element_index);
-                    const auto right_address = member_address(right, type, element_index);
-                    accumulate_equality(result_slot, left_address, right_address, *type.inner);
-                }
-            } else {
-                const auto loop = begin_runtime_loop(
-                    ir::Operand::constant(ir::Type::I32, type.length));
-                const auto left_address = member_address(left, type, loop.index);
-                const auto right_address = member_address(right, type, loop.index);
-                accumulate_equality(result_slot, left_address, right_address, *type.inner);
-                end_runtime_loop(loop);
-            }
+            const auto loop = begin_runtime_loop(
+                ir::Operand::constant(ir::Type::I32, type.length));
+            const auto left_address = member_address(left, type, loop.index);
+            const auto right_address = member_address(right, type, loop.index);
+            accumulate_equality(result_slot, left_address, right_address, *type.inner);
+            end_runtime_loop(loop);
             return load_value(result_slot, ir::Type::I1);
         }
         case SemanticType::Kind::Vec: {
@@ -105,8 +96,7 @@ ir::Operand GenerationContext::compare_stored_values(const ir::Operand &left,
             const auto result_slot = allocate_slot(ir::Type::I1);
             store_value(lengths_equal, result_slot);
 
-            const auto insertion = builder.insert_point();
-            auto &function = module.function(insertion->function);
+            auto &function = builder.current_function();
             const auto elements_block = function.add_block();
             const auto done_block = function.add_block();
             builder.conditional_branch(lengths_equal, elements_block, done_block);

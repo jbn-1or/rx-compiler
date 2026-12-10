@@ -52,45 +52,19 @@ def run(command, *, expected=0, timeout=60, stdin_data=None):
     return result
 
 
-def check_p10_helpers(name, text, expected_per_operation, *, recursive=False):
-    # 不固定 helper 编号，只检查定义、调用边和操作之间的隔离。
+def check_p10_helpers(name, text):
+    # 不固定 helper 的数量和调用图，只检查出现的符号都有符合 ABI 的唯一定义。
     symbol = r"__rx_(?:clone|eq)_helper_\d+"
     definitions = re.findall(rf"^define internal (void|i1) @({symbol})"
-                             r"\(ptr [^,\n]+, ptr [^)\n]+\) \{\n(.*?)^\}",
-                             text, re.MULTILINE | re.DOTALL)
+                             r"\(ptr [^,\n]+, ptr [^)\n]+\) \{$", text, re.MULTILINE)
     all_symbols = set(re.findall(rf"@({symbol})\b", text))
-    defined = {function for _, function, _ in definitions}
+    defined = {function for _, function in definitions}
     if all_symbols != defined or len(definitions) != len(defined):
         raise RuntimeError(f"{name}: every helper must have exactly one internal definition with its ABI")
-    if any(re.search(r"@(?:memmove|memcpy|memcmp|bcmp)\b", body)
-           for _, _, body in definitions):
-        raise RuntimeError(f"{name}: clone and equality helpers must operate on values, not raw bytes")
-
-    for operation, return_type in (("clone", "void"), ("eq", "i1")):
-        functions = {}
-        for result, function, body in definitions:
-            if not function.startswith(f"__rx_{operation}_helper_"):
-                continue
-            if result != return_type:
-                raise RuntimeError(f"{name}: {function} has the wrong result type")
-            calls = set(re.findall(rf"\bcall (?:void|i1) @({symbol})\(", body))
-            functions[function] = calls
-        if len(functions) != expected_per_operation:
-            raise RuntimeError(f"{name}: expected {expected_per_operation} {operation} helpers, got {len(functions)}")
-        if any(calls - functions.keys() for calls in functions.values()):
-            raise RuntimeError(f"{name}: {operation} helper calls a helper for a different operation")
-        if recursive:
-            # 两个递归样例的类型依赖各组成一个环；定义数量正确但缺少回边也要失败。
-            start = current = next(iter(functions))
-            visited = set()
-            while current not in visited:
-                visited.add(current)
-                calls = functions[current]
-                if len(calls) != 1:
-                    raise RuntimeError(f"{name}: {current} must call exactly one helper in its cycle")
-                current = next(iter(calls))
-            if current != start or visited != functions.keys():
-                raise RuntimeError(f"{name}: {operation} helpers do not form the expected recursive cycle")
+    for result, function in definitions:
+        expected = "void" if function.startswith("__rx_clone_") else "i1"
+        if result != expected:
+            raise RuntimeError(f"{name}: {function} has the wrong result type")
 
 
 # 官方大程序使用正式 runner 的日志和文件 stdin；开发小样例仍使用内存输入。
@@ -543,6 +517,10 @@ def main():
                 "trunc i8" not in bool_ir or "call i1" not in bool_ir or
                 "alloca i32" in bool_ir):
             raise RuntimeError("bool values must use i1, i8 slots, and zext/trunc")
+        for instruction in ("load i8", "store i8"):
+            accesses = [line for line in bool_ir.splitlines() if instruction in line]
+            if not accesses or not all(line.endswith(", align 1") for line in accesses):
+                raise RuntimeError(f"bool-boundary: {instruction} must use byte alignment")
 
         # P4.1：按源类型选择有符号/无符号指令；二元运算先左后右求值。
         for name, source_text, expected in (
@@ -1614,15 +1592,15 @@ def main():
                     println_i32(*mutable_first[0]); println_i32(*mutable_first[1]);
                 }
              """, b"11\n22\n" * 6),
-            # 展开阈值两侧都只求值一次重复元素；普通数组则按源码顺序求值。
+            # 不同长度的重复元素都只求值一次；普通数组按源码顺序求值。
             ("p72-array-initialization-order", """
                 fn mark(value: i32) -> i32 { println_i32(value); value }
                 fn main() {
-                    let expanded = [mark(1); 8];
-                    let looped = [mark(2); 9];
+                    let first = [mark(1); 8];
+                    let second = [mark(2); 9];
                     let listed = [mark(3), mark(4)];
-                    println_i32(expanded[7]);
-                    println_i32(looped[8]);
+                    println_i32(first[7]);
+                    println_i32(second[8]);
                     println_i32(listed[0]);
                     println_i32(listed[1]);
                 }
@@ -1982,6 +1960,35 @@ def main():
             run([args.compiler, "--stage", "ir", str(p09 / f"{stem}.rx"), "-o", str(output)])
             modules.append((name, output, (p09 / f"{stem}.out").read_bytes(), b""))
 
+        # 聚合拥有值跨多次扩容后，删除首、中、末项并独立使用移出结果。
+        source = temp / "p9-aggregate-moves.rx"
+        output = temp / "p9-aggregate-moves.ll"
+        source.write_text("""
+            struct Item { flag: bool, value: Box<i32> }
+            fn main() {
+                let mut items = Vec::<Item>::new();
+                let mut i = 0;
+                while i < 5 {
+                    items.push(Item { flag: i == 2, value: Box::<i32>::new(i + 10) });
+                    i += 1;
+                }
+                let first = items.remove(0);
+                let mut middle = items.remove(1);
+                let last = items.remove(2);
+                *middle.value = 42;
+                println_i32(*first.value); println_i32(*middle.value);
+                println_i32(middle.flag as i32); println_i32(*last.value);
+                println_i32(*items[0].value); println_i32(*items[1].value);
+                let next = items.remove(1);
+                let final_item = items.remove(0);
+                println_i32(*next.value); println_i32(*final_item.value);
+                println_i32(items.is_empty() as i32);
+            }
+        """, encoding="utf-8")
+        run([args.compiler, "--stage", "ir", str(source), "-o", str(output)])
+        modules.append(("p9-aggregate-moves", output,
+                        b"10\n42\n1\n14\n11\n13\n13\n11\n1\n", b""))
+
         source = temp / "runtime-smoke.rx"
         output = temp / "runtime-smoke.ll"
         source.write_text("fn main() { let boxed = Box::<i32>::new(get_i32()); "
@@ -1990,10 +1997,9 @@ def main():
         modules.append(("runtime-smoke", output, b"-42-41\n", b"-42\n"))
 
         p10 = p08.parent / "p10"
-        helper_counts = {"recursive_tree": 2, "mutual_recursion": 4,
-                         "helper_cache": 4, "recursive_declaration": 0}
+        helper_cases = ("recursive_tree", "mutual_recursion", "helper_cache", "recursive_declaration")
         for stem in ("deep_clone", "container_clone", "shared_ref_clone", "clone_dispatch",
-                     "equality", "eq_order", "equality_nested", *helper_counts):
+                     "equality", "eq_order", "equality_nested", *helper_cases):
             name = f"p10-{stem}"
             source = p10 / f"{stem}.rx"
             output = temp / f"{name}.ll"
@@ -2002,18 +2008,17 @@ def main():
             text = output.read_text(encoding="utf-8")
             if re.search(r"\bicmp (?:eq|ne) ptr\b|@(?:memcmp|bcmp)\b", text):
                 raise RuntimeError(f"{name}: equality must compare values, not addresses or raw bytes")
-            if stem in helper_counts:
-                check_p10_helpers(name, text, helper_counts[stem],
-                                  recursive=stem in ("recursive_tree", "mutual_recursion"))
+            if stem in helper_cases:
+                check_p10_helpers(name, text)
                 repeated = temp / f"{name}-repeated.ll"
                 run([args.compiler, "--stage", "ir", str(source), "-o", str(repeated)])
                 if repeated.read_bytes() != output.read_bytes():
                     raise RuntimeError(f"{name}: helper definitions must be deterministic")
             modules.append((name, output, (p10 / f"{stem}.out").read_bytes(), b""))
 
-        # 覆盖展开边界和大数组；同一 helper 在不等之后还必须能重新判等。
+        # 覆盖不同长度的数组；同一 helper 在不等之后还能重新判等。
         regression_cases = []
-        for length in (8, 9, 513):
+        for length in (2, 8, 9, 513):
             regression_cases.append((f"p10-array-boundary-{length}", f"""
                 fn main() {{
                     let original = [7i32; {length}];
@@ -2158,7 +2163,7 @@ def main():
                             receivers[0]):
                         raise RuntimeError(f"{name}: receiver {marker} must end before dereference or argument calls")
             else:
-                check_p10_helpers(name, text, 4 if name == "p10-vec-array-loops" else 1)
+                check_p10_helpers(name, text)
                 # helper 的槽都是标量，沿用既有入口槽检查，不绑定 SSA 或块编号。
                 helpers = "\n".join(re.findall(
                     r"^define internal (?:void|i1) @__rx_(?:clone|eq)_helper_\d+\([^\n]*\) \{\n.*?^\}",

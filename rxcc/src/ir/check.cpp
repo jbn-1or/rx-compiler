@@ -150,20 +150,20 @@ bool check_instruction(const Module &module, LayoutService &layouts,
                                     "call 操作数类型、归属或定义位置无效");
     } else if (const auto *load = std::get_if<Load>(&instruction.operation)) {
         // 读取类型由结果类型给出，地址必须是可用的 ptr。
-        if (!valid_storage(instruction.result_type, load->alignment) ||
+        if (!valid_storage(instruction.result_type) ||
             !instruction.result || load->address.type != Type::Ptr ||
             !available(load->address))
             return report_error(diagnostics, function,
-                                "load 类型、地址、对齐或结果无效");
+                                "load 类型、地址或结果无效");
     } else if (const auto *store = std::get_if<Store>(&instruction.operation)) {
-        // 值本身决定写入类型；对齐合法、地址可用，且 store 不产生结果。
-        if (!valid_storage(store->value.type, store->alignment) ||
+        // 值本身决定写入类型；地址可用，且 store 不产生结果。
+        if (!valid_storage(store->value.type) ||
             instruction.result_type != Type::Void || instruction.result ||
             !available(store->value) ||
             store->address.type != Type::Ptr ||
             !available(store->address))
             return report_error(diagnostics, function,
-                                "store 类型、地址、对齐或结果无效");
+                                "store 类型、地址或结果无效");
     } else if (const auto *binary =
                    std::get_if<BinaryOperation>(&instruction.operation)) {
         // 两侧类型必须一致且适合该指令，结果类型与操作数类型相同。
@@ -449,16 +449,12 @@ bool check_module(const Module &module, std::ostream &diagnostics) {
     LayoutService layouts(module);
     if (!check_named_types(module, layouts, diagnostics))
         return false;
-    // 函数 ID 要匹配所属模块和函数表下标，函数名也不能在模块中重复。
-    for (std::size_t function_index = 0;
-         function_index < module.functions().size(); ++function_index) {
-        const auto &function = *module.functions()[function_index];
-        if (function.id != IRFunctionId{module.identity(), function_index} ||
-            !valid_symbol_name(function.name) ||
-            module.find_function(function.name) != &function ||
-            (function.linkage != Linkage::Internal &&
-             function.linkage != Linkage::External)) {
-            diagnostics << "IR 内部错误：函数身份、符号或链接属性无效/重复\n";
+    // 名称和不可变身份由登记过程保证；链接属性仍可能在登记后改变。
+    for (const auto &owned : module.functions()) {
+        const auto &function = *owned;
+        if (function.linkage != Linkage::Internal &&
+            function.linkage != Linkage::External) {
+            diagnostics << "IR 内部错误：函数链接属性无效\n";
             return false;
         }
         if (!check_function(module, layouts, function, diagnostics))

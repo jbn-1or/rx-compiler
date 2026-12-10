@@ -11,7 +11,7 @@ namespace rx::ir {
 namespace {
 
 // 只输出操作数的值，用于同一条指令只打印一次类型的位置。
-void value(std::ostream &output, const Operand &operand) {
+void print_value(std::ostream &output, const Operand &operand) {
     // 有值 ID 时输出 SSA 名称，否则输出整数常量。
     if (const auto *value_id = operand.value_id()) {
         output << "%v_" << value_id->index;
@@ -38,14 +38,14 @@ void value(std::ostream &output, const Operand &operand) {
 }
 
 // 输出操作数的类型和值，例如 i32 42 或 i32 %v_0。
-void operand(std::ostream &output, const Operand &operand) {
+void print_operand(std::ostream &output, const Operand &operand) {
     output << type_name(operand.type) << ' ';
-    value(output, operand);
+    print_value(output, operand);
 }
 
 // 输出指令；有结果时先输出 %v_<编号> =。
-void instruction(std::ostream &output, const Module &module,
-                 const Instruction &instruction) {
+void print_instruction(std::ostream &output, const Module &module,
+                       const Instruction &instruction) {
     output << "  ";
     // 有结果的指令先打印 SSA 名字，再打印指令本身。
     if (instruction.result)
@@ -55,50 +55,50 @@ void instruction(std::ostream &output, const Module &module,
                    std::get_if<GetElementPtr>(&instruction.operation)) {
         output << "getelementptr "
                << storage_type_text(gep->source_type, module) << ", ";
-        operand(output, gep->base);
+        print_operand(output, gep->base);
         output << ", i32 0, ";
-        operand(output, gep->member_index);
+        print_operand(output, gep->member_index);
         output << '\n';
-    // load：打印读取类型、地址和对齐。
+    // load：按读取的存储类型打印自然对齐。
     } else if (const auto *load = std::get_if<Load>(&instruction.operation)) {
         output << "load " << type_name(instruction.result_type) << ", ";
-        operand(output, load->address);
-        output << ", align " << load->alignment << '\n';
-    // store：打印写入值、目标地址和对齐。
+        print_operand(output, load->address);
+        output << ", align " << scalar_layout(instruction.result_type).alignment << '\n';
+    // store：按写入值的存储类型打印自然对齐。
     } else if (const auto *store = std::get_if<Store>(&instruction.operation)) {
         output << "store ";
-        operand(output, store->value);
+        print_operand(output, store->value);
         output << ", ";
-        operand(output, store->address);
-        output << ", align " << store->alignment << '\n';
+        print_operand(output, store->address);
+        output << ", align " << scalar_layout(store->value.type).alignment << '\n';
     // 二元运算：只打印普通指令，不附加 nsw/nuw/exact 等语义承诺。
     // 类型只打印一次，两个操作数用逗号分隔。
     } else if (const auto *binary =
                    std::get_if<BinaryOperation>(&instruction.operation)) {
         output << binary_op_name(binary->operation) << ' '
                << type_name(binary->left.type) << ' ';
-        value(output, binary->left);
+        print_value(output, binary->left);
         output << ", ";
-        value(output, binary->right);
+        print_value(output, binary->right);
         output << '\n';
     // 比较：先打印 icmp 谓词和操作数类型，再打印两个操作数。
     } else if (const auto *comparison =
                    std::get_if<Compare>(&instruction.operation)) {
         output << "icmp " << comparison_name(comparison->predicate) << ' '
                << type_name(comparison->left.type) << ' ';
-        value(output, comparison->left);
+        print_value(output, comparison->left);
         output << ", ";
-        value(output, comparison->right);
+        print_value(output, comparison->right);
         output << '\n';
     // zext：把较窄整数扩展成较宽整数。
     } else if (const auto *extension = std::get_if<ZExt>(&instruction.operation)) {
         output << "zext ";
-        operand(output, extension->value);
+        print_operand(output, extension->value);
         output << " to " << type_name(instruction.result_type) << '\n';
     // trunc：把较宽整数截断成较窄整数。
     } else if (const auto *truncation = std::get_if<Trunc>(&instruction.operation)) {
         output << "trunc ";
-        operand(output, truncation->value);
+        print_operand(output, truncation->value);
         output << " to " << type_name(instruction.result_type) << '\n';
     // call：打印返回类型、被调函数名和实参列表。
     } else {
@@ -111,7 +111,7 @@ void instruction(std::ostream &output, const Module &module,
             // 只有第一个实参前不加分隔符。
             if (argument_index)
                 output << ", ";
-            operand(output, call.arguments[argument_index]);
+            print_operand(output, call.arguments[argument_index]);
         }
         output << ")\n";
     }
@@ -159,7 +159,7 @@ std::string module_text(const Module &module) {
             if (function.is_declaration())
                 output << type_name(abi.parameters[parameter_index]);
             else
-                operand(output, function.argument(parameter_index));
+                print_operand(output, function.argument(parameter_index));
         }
         output << ')';
         // 只有声明时到此结束，不打印块和结尾花括号。
@@ -179,7 +179,7 @@ std::string module_text(const Module &module) {
                            << storage_type_text(allocation.storage_type, module)
                            << ", align " << allocation.alignment << '\n';
             for (const auto &operation : block.instructions)
-                instruction(output, module, operation);
+                print_instruction(output, module, operation);
             const auto &terminator = *block.terminator;
             // ret 打印返回值；跳转打印目标标签，condbr 先打印 i1 条件。
             if (const auto *return_instruction =
@@ -187,7 +187,7 @@ std::string module_text(const Module &module) {
                 output << "  ret ";
                 // 有返回值时打印操作数，裸返回打印 void。
                 if (return_instruction->value)
-                    operand(output, *return_instruction->value);
+                    print_operand(output, *return_instruction->value);
                 else
                     output << "void";
             } else if (const auto *branch =
@@ -196,7 +196,7 @@ std::string module_text(const Module &module) {
             } else {
                 const auto &conditional = std::get<ConditionalBranch>(terminator);
                 output << "  br ";
-                operand(output, conditional.condition);
+                print_operand(output, conditional.condition);
                 output << ", label %bb_" << conditional.when_true.index
                        << ", label %bb_" << conditional.when_false.index;
             }

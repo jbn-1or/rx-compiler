@@ -111,20 +111,18 @@ struct GetElementPtr {
 // 不检查操作数归属、定义位置或源类型布局。
 bool valid_member_index(const Module &module, const StorageType &source_type,
                         const Operand &member_index);
-// 保存 load 指令的地址和对齐；读取类型由指令结果类型给出。
+// 保存 load 指令的地址；读取类型由指令结果类型给出。
 struct Load {
     Operand address; // 要读取的地址操作数，类型必须是 ptr。
-    uint32_t alignment; // 地址的对齐字节数，必须是非零的 2 的幂。
 };
 // 保存 store 指令把哪个值写到哪个地址。
 struct Store {
     Operand value; // 要写入的值，其类型同时决定存储类型：i32、i8 或 ptr。
     Operand address; // 目标地址操作数，类型必须是 ptr。
-    uint32_t alignment; // 地址的对齐字节数，必须是非零的 2 的幂。
 };
-// 存储类型支持 i32、i8 和 ptr；对齐必须是非零的 2 的幂。
-bool valid_storage(Type type, uint32_t alignment);
-// 自有存储类型可用于 alloca：标量沿用上面的规则，聚合只要求合法对齐和完整结构。
+// 标量存储类型支持 i32、i8 和 ptr。
+bool valid_storage(Type type);
+// 自有存储类型可用于 alloca：标量沿用上面的规则，并要求合法对齐和完整结构。
 bool valid_storage(const StorageType &type, uint32_t alignment);
 // 保存 zext 指令：把较窄整数的无符号位模式扩展成较宽整数。
 struct ZExt {
@@ -225,7 +223,7 @@ struct Function {
     // 保存函数身份、名称、签名和链接属性，并为参数预分配值 ID。
     Function(IRFunctionId function_id, std::string name, FunctionABI abi,
              Linkage linkage);
-    IRFunctionId id; // 这个函数的 IR ID，在添加到模块时分配，不直接使用语义分析的 FunctionId。
+    const IRFunctionId id; // 这个函数的 IR ID，在添加到模块时分配，不直接使用语义分析的 FunctionId。
     const std::string name; // 这个不可变的 LLVM 全局符号名同时用于函数表的名称索引。
     Linkage linkage; // 符号链接属性，决定是否仅在模块内部可见。
     FunctionABI abi; // 函数签名和按值聚合存储信息。
@@ -282,6 +280,9 @@ public:
     // 按 ABI 登记函数并分配函数和参数的 ID；名称不能重复，函数体随后再添加。
     IRFunctionId add_function(std::string name, FunctionABI abi,
                               Linkage linkage);
+    // 按名称复用外部函数，尚未登记时按给定 ABI 创建外部声明。
+    IRFunctionId get_or_declare_external_function(const std::string &name,
+                                                  FunctionABI abi);
     // 按函数名查找，找不到时返回 nullptr。
     Function *find_function(const std::string &name);
     const Function *find_function(const std::string &name) const;
@@ -307,8 +308,5 @@ private:
     std::unordered_map<std::string, Function *> functions_by_name_; // 函数名到函数对象的索引，不拥有函数对象。
     std::vector<NamedType> named_types_; // 按登记顺序保存的自有命名结构体类型。
 };
-
-// 判断函数名是否可以不加引号，直接写入 LLVM 文本。
-bool valid_symbol_name(const std::string &name);
 
 } // namespace rx::ir

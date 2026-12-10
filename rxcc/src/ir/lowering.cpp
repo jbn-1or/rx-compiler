@@ -38,10 +38,10 @@ GenerationContext::emit_expression(const Expression &expression, ResultUse use) 
         auto place = emit_place(expression);
         if (path_ended(place))
             return PathEnded{};
-        const auto &source = std::get<Place>(place);
-        // 地址已求值；丢弃可存储的值不需要读取标量或创建聚合快照。
-        if (use == ResultUse::Discard && is_storable_value(*source.type))
+        // 地址已求值；丢弃值不需要读取标量或创建聚合快照。
+        if (use == ResultUse::Discard)
             return UnitResult{};
+        const auto &source = std::get<Place>(place);
         return read_stored_value(source.address, *source.type,
                                  StorageOrigin::SourcePlace);
     }
@@ -97,7 +97,7 @@ GenerationContext::emit_expression(const Expression &expression, ResultUse use) 
 
     // 显式 unit 不需要生成 IR 指令。
     if (dynamic_cast<const UnitExpression *>(&expression))
-        return EmitResult{UnitResult{}};
+        return UnitResult{};
     // 赋值正常完成后产生 unit；先求 RHS，再求目标并写入。
     if (const auto *assignment =
             dynamic_cast<const AssignmentExpression *>(&expression))
@@ -114,7 +114,7 @@ GenerationContext::emit_expression(const Expression &expression, ResultUse use) 
             return result;
         // 块用于循环体等结果被丢弃的位置时，尾表达式自身可能是有类型的发散值。
         if (!block->tail)
-            return EmitResult{UnitResult{}};
+            return UnitResult{};
         return use == ResultUse::Value
                    ? emit_value(*block->tail)
                    : emit_discarded_expression(*block->tail);
@@ -140,7 +140,7 @@ GenerationContext::emit_statements(const BlockExpression &block) {
         if (path_ended(result))
             return result;
     }
-    return EmitResult{UnitResult{}};
+    return UnitResult{};
 }
 
 // 按表达式自身的类型求值；正常结果可丢弃，但提前离开的路径必须传给外层。
@@ -149,7 +149,7 @@ GenerationContext::emit_discarded_expression(const Expression &expression) {
     auto result = emit_expression(expression, ResultUse::Discard);
     if (path_ended(result))
         return result;
-    return EmitResult{UnitResult{}};
+    return UnitResult{};
 }
 
 // 生成一个完整函数体：入口 slot、语句、尾表达式和正常返回。
@@ -159,12 +159,8 @@ void GenerationContext::emit_function_body(const FunctionSymbol &function,
     local_addresses_.clear();
     auto &ir_function = module.function(id);
     current_return_type_ = &function.return_type;
-    function_result_pointer_.reset();
-    std::size_t argument_index = 0;
-    // 聚合返回的第一个降级形参由调用者提供，保存最终结果的地址。
-    if (ir_function.abi.result_storage) {
-        function_result_pointer_ = ir_function.argument(argument_index++);
-    }
+    // 聚合返回的第一个降级形参由调用者提供，不属于源函数形参。
+    std::size_t argument_index = ir_function.abi.result_storage ? 1 : 0;
     const auto &parameter_locals = semantics.function_locals.at(function.id);
     // 聚合实参已是调用方的私有快照；其余参数（含引用）仍需可取址的 slot。
     const auto bind_parameter = [&](LocalId local) {

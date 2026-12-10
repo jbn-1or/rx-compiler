@@ -26,8 +26,7 @@ GenerationContext::emit_if(const IfExpression &expression,
     const auto condition = std::get<ir::Operand>(condition_result);
 
     // 条件可能包含嵌套控制流，插入点在求值后以 builder 记录的当前块为准。
-    const auto insertion = builder.insert_point();
-    auto &function = module.function(insertion->function);
+    auto &function = builder.current_function();
 
     std::optional<ir::Operand> result_slot;
     if (needs_value)
@@ -67,8 +66,8 @@ GenerationContext::emit_if(const IfExpression &expression,
         return PathEnded{};
     builder.set_insert_point(*merge_block);
     if (result_slot)
-        return read_stored_value(*result_slot, result_type);
-    return EmitResult{UnitResult{}};
+        return read_stored_value(*result_slot, result_type, StorageOrigin::PrivateSlot);
+    return UnitResult{};
 }
 
 // 生成短路逻辑：先求左侧，再由左侧决定是否进入右侧。
@@ -86,8 +85,7 @@ GenerationContext::emit_logical(const BinaryExpression &expression,
     const auto left_value = std::get<ir::Operand>(left_result);
 
     // 条件可能包含嵌套控制流，插入点在求值后以 builder 记录的当前块为准。
-    const auto insertion = builder.insert_point();
-    auto &function = module.function(insertion->function);
+    auto &function = builder.current_function();
 
     // 丢弃结果时短路边可以直接到出口，不需要专门的写槽块。
     std::optional<ir::Operand> result_slot;
@@ -122,15 +120,14 @@ GenerationContext::emit_logical(const BinaryExpression &expression,
     builder.set_insert_point(merge_block);
     if (result_slot)
         return EmitResult{load_value(*result_slot, ir::Type::I1)};
-    return EmitResult{UnitResult{}};
+    return UnitResult{};
 }
 
 // 生成 while：当前块先跳到 cond，cond 每轮重新求值并选择 body 或 exit；
 // body 正常完成时跳回 cond，提前 return 的分支不再加回边。
 EmitResult
 GenerationContext::emit_while(const WhileExpression &expression) {
-    const auto insertion = builder.insert_point();
-    auto &function = module.function(insertion->function);
+    auto &function = builder.current_function();
 
     // 条件放在独立块中，回边跳回同一个块，因此每轮都会重新执行条件。
     const auto condition_block = function.add_block();
@@ -159,7 +156,7 @@ GenerationContext::emit_while(const WhileExpression &expression) {
 
     // 条件 false 的正常出口继续执行 while 之后的语句。
     builder.set_insert_point(exit_block);
-    return EmitResult{UnitResult{}};
+    return UnitResult{};
 }
 
 // 生成 loop：body 正常完成时跳回自己继续下一轮。
@@ -178,8 +175,7 @@ GenerationContext::emit_loop(const LoopExpression &expression,
         result = Place{allocate_storage_slot(ir::storage_type_of(result_type)), &result_type};
     }
 
-    const auto insertion = builder.insert_point();
-    auto &function = module.function(insertion->function);
+    auto &function = builder.current_function();
 
     // 当前块先进入循环体；回边直接跳回同一个块，不复制循环体代码。
     const auto body_block = function.add_block();
@@ -200,8 +196,8 @@ GenerationContext::emit_loop(const LoopExpression &expression,
     builder.set_insert_point(*exit);
     // 退出边都已经写入结果后，exit 才读取共同 slot 得到 loop 的值。
     if (result)
-        return read_stored_value(result->address, *result->type);
-    return EmitResult{UnitResult{}};
+        return read_stored_value(result->address, *result->type, StorageOrigin::PrivateSlot);
+    return UnitResult{};
 }
 
 // 生成 break：先按 sema 记录求值并转换结果，写 loop result slot 后跳到退出块。
@@ -222,7 +218,7 @@ GenerationContext::emit_break(const BreakExpression &expression) {
     // 子表达式的嵌套帧已弹出，首次正常 break 才创建出口。
     auto &frame = loop_frames_.back();
     if (!frame.break_target)
-        frame.break_target = module.function(builder.insert_point()->function).add_block();
+        frame.break_target = builder.current_function().add_block();
     builder.branch(*frame.break_target);
     return PathEnded{};
 }
@@ -235,10 +231,10 @@ EmitResult GenerationContext::emit_continue() {
 
 // 生成计数循环的初始化和条件判断，调用方接着在循环体中生成操作。
 GenerationContext::RuntimeLoop GenerationContext::begin_runtime_loop(ir::Operand count) {
-    auto &function = module.function(builder.insert_point()->function);
+    auto &function = builder.current_function();
     const auto zero = ir::Operand::constant(ir::Type::I32, 0);
     const auto index_slot = allocate_slot(ir::Type::I32);
-    builder.store(zero, index_slot, 4);
+    builder.store(zero, index_slot);
 
     const auto condition_block = function.add_block();
     const auto body_block = function.add_block();
@@ -258,7 +254,7 @@ GenerationContext::RuntimeLoop GenerationContext::begin_runtime_loop(ir::Operand
 void GenerationContext::end_runtime_loop(const RuntimeLoop &loop) {
     const auto one = ir::Operand::constant(ir::Type::I32, 1);
     const auto next = builder.binary(ir::BinaryOp::Add, loop.index, one);
-    builder.store(next, loop.index_slot, 4);
+    builder.store(next, loop.index_slot);
     builder.branch(loop.condition_block);
     builder.set_insert_point(loop.exit_block);
 }

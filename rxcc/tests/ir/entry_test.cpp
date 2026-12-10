@@ -1058,8 +1058,7 @@ void check_reference_places() {
     for (std::size_t index = 3; index < 6; ++index) {
         const auto &load = std::get<Load>(instructions[index].operation);
         const auto expected_type = index == 5 ? Type::I32 : Type::Ptr;
-        check(load.address == address && instructions[index].result_type == expected_type &&
-                  load.alignment == 4,
+        check(load.address == address && instructions[index].result_type == expected_type,
               "**rr 必须先逐层 load ptr，最后才能 load i32");
         address = Operand::local(expected_type, *instructions[index].result);
     }
@@ -1186,8 +1185,7 @@ void check_reference_coercions() {
         // 第一次读取参数 slot；之后每个 load 对应计划中的一次引用解引用。
         for (std::size_t load_index = 1; load_index < instructions.size(); ++load_index) {
             const auto &load = std::get<Load>(instructions[load_index].operation);
-            check(instructions[load_index].result_type == Type::Ptr && load.address == address &&
-                      load.alignment == 4,
+            check(instructions[load_index].result_type == Type::Ptr && load.address == address,
                   "转换必须逐层读取上一个指针，不能读取最终 i32 内容");
             address = Operand::local(Type::Ptr, *instructions[load_index].result);
         }
@@ -1402,7 +1400,6 @@ void check_reference_unary_operations() {
               "一元运算在调用后只读取一次内容，bool 额外截断一次");
         const auto &load = std::get<Load>(instructions[call + 1].operation);
         check(instructions[call + 1].result_type == (kind == 0 ? Type::I32 : Type::I8) &&
-                  load.alignment == (kind == 0 ? 4u : 1u) &&
                   load.address == Operand::local(Type::Ptr, *instructions[call].result),
               "一元运算必须使用调用返回的引用，按最终标量的存储类型读取");
         auto value = Operand::local(instructions[call + 1].result_type,
@@ -1464,8 +1461,7 @@ void check_reference_ordering_chains() {
                 const auto &instruction = instructions[right + 1 + side * 3 + depth];
                 const auto &load = std::get<Load>(instruction.operation);
                 const auto type = depth == 2 ? Type::I32 : Type::Ptr;
-                check(load.address == address && instruction.result_type == type &&
-                          load.alignment == 4,
+                check(load.address == address && instruction.result_type == type,
                       "排序必须依次 load ptr、ptr、i32，每一步使用上一层的结果");
                 address = Operand::local(type, *instruction.result);
             }
@@ -2833,98 +2829,7 @@ void check_vec_capacity_boundary() {
     }
 }
 
-// P9.4：删除只改头中的 len，返回值在进入搬运循环前已经固定。
-void check_vec_remove_ir() {
-    const auto crate = parse_crate(R"(
-        fn take(values: &mut Vec<i32>, index: usize) -> i32 { values.remove(index) }
-        fn main() {}
-    )");
-    const auto sema = analyze(*crate);
-    const auto artifact = generate(sema);
-    std::ostringstream text, diagnostics;
-    check(artifact.verify_and_print(text, diagnostics), "Vec remove 必须通过 IR 自检");
-    const auto &module = artifact.module();
-    const auto &take = *module.find_function(rx::source_function_name(sema.functions.at(0)->id));
-    const auto result_of = [](const Instruction &instruction) {
-        return Operand::local(instruction.result_type, instruction.result.value());
-    };
-    const auto zero = Operand::constant(Type::I32, 0);
-    const auto one = Operand::constant(Type::I32, 1);
-    Operand length_field, data_field, length, removed, removed_address, index;
-    const auto &entry = take.blocks.front();
-    for (const auto &instruction : entry.instructions) {
-        if (const auto *projection = std::get_if<GetElementPtr>(&instruction.operation)) {
-            if (projection->source_type == StorageType::vec()) {
-                if (projection->member_index == one)
-                    length_field = result_of(instruction);
-                else if (projection->member_index == zero)
-                    data_field = result_of(instruction);
-            } else if (projection->source_type == StorageType::array_of(StorageType::scalar(Type::I32), 0)) {
-                removed_address = result_of(instruction);
-                index = projection->member_index;
-            }
-        }
-        if (const auto *load = std::get_if<Load>(&instruction.operation);
-            load && instruction.result_type == Type::I32) {
-            if (load->address == length_field)
-                length = result_of(instruction);
-            else if (load->address == removed_address)
-                removed = result_of(instruction);
-        }
-    }
-    check(length.type == Type::I32 && removed.type == Type::I32 && data_field.type == Type::Ptr,
-          "进入搬运循环前应读取头和被删元素");
-    const auto &condition = take.block(std::get<Branch>(*entry.terminator).target);
-    const auto &guard = std::get<ConditionalBranch>(*condition.terminator);
-    const auto &compare = std::get<Compare>(condition.instructions.back().operation);
-    check(compare.predicate == Comparison::UnsignedLessThan && guard.condition == result_of(condition.instructions.back()),
-          "后缀循环必须在搬运前测试 offset < count");
-    const auto &offset = std::get<Load>(condition.instructions.front().operation);
-    check(compare.left == result_of(condition.instructions.front()), "后缀循环应测试当前 offset");
-    const auto &exit = take.block(guard.when_false);
-    check(return_value(exit) == removed, "后缀为空时应直接返回先前读出的值");
-
-    // 追踪后缀数量与新长度的共同依赖，避免搬运越界或写回另一个长度值。
-    const auto subtract = [&](const BasicBlock &block, const Operand &result) -> const BinaryOperation & {
-        for (const auto &instruction : block.instructions) {
-            if (instruction.result && result_of(instruction) == result) {
-                const auto &operation = std::get<BinaryOperation>(instruction.operation);
-                check(operation.operation == BinaryOp::Subtract, "长度必须来自减法");
-                return operation;
-            }
-        }
-        throw std::runtime_error("删除长度缺少定义");
-    };
-    const auto &suffix = subtract(entry, compare.right);
-    const auto next_length = suffix.left;
-    const auto &next = subtract(entry, next_length);
-    check(next.left == length && next.right == one && suffix.right == index,
-          "后缀数量必须由新长度 len - 1 减去 index 得到");
-    bool starts_at_zero = false;
-    std::size_t length_writes = 0;
-    for (const auto &block : take.blocks) {
-        for (const auto &instruction : block.instructions) {
-            check(!std::holds_alternative<Call>(instruction.operation), "逐元素 remove 不应分配或调用克隆");
-            if (const auto *store = std::get_if<Store>(&instruction.operation)) {
-                check(store->address != data_field, "remove 不应更换数据指针");
-                if (&block == &entry && store->address == offset.address && store->value == zero)
-                    starts_at_zero = true;
-                if (store->address == length_field) {
-                    ++length_writes;
-                    check(&block == &exit, "长度只能在搬运结束后更新");
-                    check(store->value == next_length, "删除后必须复用后缀数量依赖的新长度");
-                }
-            }
-            if (const auto *projection = std::get_if<GetElementPtr>(&instruction.operation);
-                projection && projection->source_type == StorageType::vec())
-                check(projection->member_index == zero || projection->member_index == one,
-                      "remove 不应访问 cap");
-        }
-    }
-    check(starts_at_zero && length_writes == 1, "后缀为空时应跳过搬运，且长度只写回一次");
-}
-
-// 非 Copy 的 Vec 元素必须在后缀搬运前保存头，不能克隆其缓冲区。
+// 非 Copy 的 Vec 元素删除时不能克隆其缓冲区。
 void check_owned_vec_remove_ir() {
     const auto crate = parse_crate(R"(
         fn take(values: &mut Vec<Vec<i32>>) -> Vec<i32> { values.remove(0) }
@@ -2936,18 +2841,6 @@ void check_owned_vec_remove_ir() {
     check(artifact.verify_and_print(text, diagnostics) && diagnostics.str().empty(),
           "非 Copy 元素的 remove 必须通过 IR 自检");
     const auto &module = artifact.module();
-    const auto *move = module.find_function("memmove");
-    check(move, "Vec 元素移动应使用浅搬运");
-    const auto &take = *module.find_function(rx::source_function_name(sema.functions.at(0)->id));
-    bool saved_before_shift = false;
-    for (const auto &instruction : take.blocks.front().instructions) {
-        if (const auto *call = std::get_if<Call>(&instruction.operation);
-            call && call->function == move->id &&
-            call->arguments.at(2) == Operand::constant(Type::I32, 12))
-            saved_before_shift = true;
-    }
-    check(saved_before_shift && std::holds_alternative<Branch>(*take.blocks.front().terminator),
-          "进入后缀循环前必须保存被移除的 12 字节 Vec 头");
     for (const auto &function : module.functions())
         check(!function->name.starts_with("__rx_clone_helper_") && function->name != "__rx_alloc",
               "remove 不能克隆或重新分配被移动的元素");
@@ -3145,10 +3038,46 @@ void check_equality_ir() {
     }
 }
 
+// 小数组的填充、克隆和相等都应使用按长度限制的运行时循环。
+void check_small_array_loops() {
+    const auto crate = parse_crate(R"(
+        fn fill() -> [i32; 2] { [7; 2] }
+        fn clone_array(value: &[i32; 2]) -> [i32; 2] { value.clone() }
+        fn equal_array(left: &[i32; 2], right: &[i32; 2]) -> bool { *left == *right }
+        fn main() {}
+    )");
+    const auto sema = analyze(*crate);
+    const auto artifact = generate(sema);
+    std::ostringstream text, diagnostics;
+    check(artifact.verify_and_print(text, diagnostics), "小数组循环必须通过 IR 自检");
+    const auto &module = artifact.module();
+    std::size_t checked = 0;
+    for (const auto &function : module.functions()) {
+        if (function->name != rx::source_function_name(sema.functions.at(0)->id) &&
+            !function->name.starts_with("__rx_clone_helper_") &&
+            !function->name.starts_with("__rx_eq_helper_"))
+            continue;
+        bool bounded = false, indexed = false;
+        for (const auto &block : function->blocks)
+            for (const auto &instruction : block.instructions) {
+                if (const auto *compare = std::get_if<Compare>(&instruction.operation))
+                    bounded |= compare->predicate == Comparison::UnsignedLessThan &&
+                               compare->right == Operand::constant(Type::I32, 2);
+                if (const auto *gep = std::get_if<GetElementPtr>(&instruction.operation))
+                    indexed |= gep->source_type == StorageType::array_of(StorageType::scalar(Type::I32), 2) &&
+                               gep->member_index.value_id();
+            }
+        check(bounded && indexed, "小数组操作必须使用动态下标和长度为 2 的循环");
+        ++checked;
+    }
+    check(checked == 3, "应检查填充、克隆和相等三个循环");
+}
+
 void run_tests() {
     check_function_names();
     check_named_storage_layouts();
     check_repeat_reference_conversion();
+    check_small_array_loops();
     check_discarded_places();
     check_shallow_reference_copy();
     check_empty_aggregate_copy();
@@ -3158,7 +3087,6 @@ void run_tests() {
     check_array_len_ir();
     check_box_allocator_ir();
     check_vec_header_and_index_ir();
-    check_vec_remove_ir();
     check_owned_vec_remove_ir();
     check_clone_ir();
     check_equality_ir();

@@ -128,21 +128,23 @@ private:
     void store_prepared_value(const ir::Operand &destination,
                               const EmitResult &prepared,
                               const SemanticType &type);
-    // 按值浅搬运；聚合使用可处理重叠的字节复制，Vec 只搬运头。
-    void copy_value(const ir::Operand &destination, const ir::Operand &source,
-                    const SemanticType &type);
+    // 按布局浅搬运聚合，允许重叠；Vec 只搬运头。
+    void copy_aggregate(const ir::Operand &destination, const ir::Operand &source,
+                        const SemanticType &type);
+    // 搬运已知非空的连续字节，允许源和目标重叠。
+    void move_bytes(const ir::Operand &destination, const ir::Operand &source,
+                    ir::Operand size);
     // 源位置可能被后续表达式修改，私有结果槽则已经是独立的值。
     enum class StorageOrigin { SourcePlace, PrivateSlot };
     EmitResult read_stored_value(
         const ir::Operand &address, const SemanticType &type,
-        StorageOrigin origin = StorageOrigin::PrivateSlot);
+        StorageOrigin origin);
     // 取得数组元素地址，或按声明序号取得结构体字段地址。
     ir::Operand member_address(const ir::Operand &address,
                                const SemanticType &type, ir::Operand index);
-    // 将同一个已求好的值写入每个数组元素，小数组展开，大数组生成循环。
+    // 将同一个已求好的值通过循环写入每个数组元素。
     void fill_array(const ir::Operand &address, const SemanticType &type,
                     const EmitResult &value);
-    static constexpr uint64_t array_unroll_limit = 8; // 小数组直接展开的最大元素数。
 
     // lowering/control_flow.cpp：if 的分块、跳转和正常边汇合。
     // 仅在调用方需要数据结果时创建 slot，供正常分支写入并在汇合块读回。
@@ -200,8 +202,8 @@ private:
                                       const SemanticType &operand_type,
                                       ir::Operand left, ir::Operand right);
     // 完成标量操作数：直接标量已可用；沿语义阶段允许的引用层逐层读取目标。
-    ir::Operand finish_scalar_operand(ir::Operand value,
-                                       const SemanticType &type);
+    ir::Operand read_scalar_operand(ir::Operand value,
+                                    const SemanticType &type);
 
     // lowering/statements.cpp：绑定、写入和返回。
     // 先生成初始化器，再登记新绑定的存储地址。
@@ -242,6 +244,9 @@ private:
     // Vec::push：按当前头决定是否增长，搬运活动元素后写入新元素并更新 len。
     EmitResult emit_vec_push(const SemanticType &vec_type, ir::Operand header,
                              const EmitResult &element);
+    // 满容量时增长缓冲区并浅搬运活动元素，完成后停在增长路径的末尾。
+    void grow_vec_buffer(const SemanticType &element_type, ir::Operand header,
+                         ir::Operand length, ir::Operand next_length);
     // Vec::remove：先保存被移除值，再把后缀左移一位并更新 len。
     EmitResult emit_vec_remove(const SemanticType &vec_type, ir::Operand header,
                                ir::Operand index);
@@ -301,7 +306,6 @@ private:
     // 按请求顺序保存全部辅助函数；函数体在主函数体之后统一生成。
     std::vector<Helper> helpers_;
     const SemanticType *current_return_type_ = nullptr; // 当前函数的源返回类型。
-    std::optional<ir::Operand> function_result_pointer_; // 聚合返回的调用者结果地址。
 };
 
 } // namespace rx

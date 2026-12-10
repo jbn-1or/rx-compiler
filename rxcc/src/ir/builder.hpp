@@ -14,6 +14,8 @@ public:
     void set_insert_point(BlockId block_id);
     // 返回当前选中块的 ID；没有选中块时返回空值。
     std::optional<BlockId> insert_point() const { return insertion_; }
+    // 返回当前块所属的函数；没有选中块或块已经结束时抛出 logic_error。
+    Function &current_function() const;
 
     // 添加函数调用并返回结果操作数；被调用函数返回 void 时返回空值。
     std::optional<Operand> call(IRFunctionId function_id,
@@ -23,11 +25,10 @@ public:
     // 从基址投影一个字段或元素，结果为 ptr，不附加 inbounds。
     Operand get_element_ptr(StorageType source_type, Operand base,
                             Operand member_index);
-    // 从地址读取指定存储类型的值，并为结果分配值 ID；保存引用的 ptr slot
-    // 读取后仍是地址，不会自动读取目标内容。
-    Operand load(Type storage_type, Operand address, uint32_t alignment);
+    // 读写的地址须满足存储类型的自然对齐；读取 ptr 得到地址，不自动读取目标。
+    Operand load(Type storage_type, Operand address);
     // 按待写入值的类型写入地址，不产生结果。
-    void store(Operand value, Operand address, uint32_t alignment);
+    void store(Operand value, Operand address);
     // 添加二元运算；两侧类型必须相同，结果类型也与操作数相同。
     Operand binary(BinaryOp operation, Operand left, Operand right);
     // 添加比较指令；两侧类型必须相同，结果类型固定为 i1。
@@ -45,8 +46,6 @@ public:
     void conditional_branch(Operand condition, BlockId when_true, BlockId when_false);
 
 private:
-    // 返回当前块所属的函数；没有选中块或块已经结束时抛出 logic_error。
-    Function &open_function() const;
     // 添加有结果的普通指令并分配值 ID。
     Operand append_value(Function &function, Type result_type, Operation operation);
     // 添加不产生结果的普通指令。

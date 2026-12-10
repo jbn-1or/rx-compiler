@@ -63,11 +63,11 @@ GenerationContext::emit_field_place(const FieldExpression &expression) {
     auto base = emit_base_place(*expression.base);
     if (path_ended(base))
         return base;
-    const auto &current = std::get<Place>(base);
-    const StructSymbol &structure = *current.type->struct_symbol;
+    const auto &base_place = std::get<Place>(base);
+    const StructSymbol &structure = *base_place.type->struct_symbol;
     const auto &field_type = structure.field_types.at(expression.field);
     const auto field_index = field_declaration_index(structure, expression.field);
-    const auto address = member_address(current.address, *current.type,
+    const auto address = member_address(base_place.address, *base_place.type,
         ir::Operand::constant(ir::Type::I32, static_cast<uint32_t>(field_index)));
     return PlaceResult{Place{address, &field_type}};
 }
@@ -79,22 +79,22 @@ GenerationContext::emit_index_place(const IndexExpression &expression) {
     auto base = emit_base_place(*expression.base);
     if (path_ended(base))
         return base;
-    const auto &current = std::get<Place>(base);
+    const auto &base_place = std::get<Place>(base);
     auto index = emit_value(*expression.index);
     if (path_ended(index))
         return PathEnded{};
     const auto index_operand = std::get<ir::Operand>(index);
-    if (current.type->kind == SemanticType::Kind::Vec) {
+    if (base_place.type->kind == SemanticType::Kind::Vec) {
         // Vec 头保存缓冲区指针；元素地址必须由该指针加下标得到，
         // 不能把头本身的地址当作元素缓冲区。
-        const auto data_address = vec_field_address(current.address, VecField::Data);
-        const auto data = builder.load(ir::Type::Ptr, data_address, 4);
-        const auto address = vec_element_address(data, *current.type->inner, index_operand);
-        return PlaceResult{Place{address, current.type->inner.get()}};
+        const auto data_address = vec_field_address(base_place.address, VecField::Data);
+        const auto data = builder.load(ir::Type::Ptr, data_address);
+        const auto address = vec_element_address(data, *base_place.type->inner, index_operand);
+        return PlaceResult{Place{address, base_place.type->inner.get()}};
     }
     // sema 已确认索引基址是 Vec 或数组。
-    const auto address = member_address(current.address, *current.type, index_operand);
-    return PlaceResult{Place{address, current.type->inner.get()}};
+    const auto address = member_address(base_place.address, *base_place.type, index_operand);
+    return PlaceResult{Place{address, base_place.type->inner.get()}};
 }
 
 // 借用原位置以保留别名；聚合值已有独立存储，只有标量值需要临时槽。

@@ -128,19 +128,19 @@ bool valid_comparison(Comparison comparison, Type operand_type) {
     return false;
 }
 
-namespace {
 // i1 只用于计算，存储 bool 时使用 i8。
-bool valid_scalar_storage(Type type) {
+bool valid_storage(Type type) {
     return type == Type::I32 || type == Type::I8 || type == Type::Ptr;
 }
 
+namespace {
 // 递归检查数组元素；命名结构体的字段和实际布局由布局服务核对。
 bool valid_storage_shape(const StorageType &type) {
     switch (type.kind) {
         case StorageType::Kind::Unit:
             return false;
         case StorageType::Kind::Scalar:
-            return valid_scalar_storage(type.scalar_type);
+            return valid_storage(type.scalar_type);
         case StorageType::Kind::Array:
             return type.element && valid_storage_shape(*type.element);
         case StorageType::Kind::Struct:
@@ -150,11 +150,6 @@ bool valid_storage_shape(const StorageType &type) {
     return false;
 }
 } // namespace
-
-// 标量读写需要支持的存储类型和非零的 2 的幂对齐。
-bool valid_storage(Type type, uint32_t alignment) {
-    return std::has_single_bit(alignment) && valid_scalar_storage(type);
-}
 
 // 对齐属于整次分配，不必在检查数组元素时重复验证。
 bool valid_storage(const StorageType &type, uint32_t alignment) {
@@ -273,13 +268,13 @@ bool is_aggregate_storage(const StorageType &storage) {
            storage.kind == StorageType::Kind::Vec;
 }
 
-} // namespace
-
 // 检查函数名能否直接写入 LLVM 文本而不加引号；首字符不能是数字。
 bool valid_symbol_name(const std::string &name) {
     return !name.empty() && is_symbol_initial_character(name.front()) &&
            std::all_of(name.begin(), name.end(), is_symbol_character);
 }
+
+} // namespace
 
 // 检查形参类型和隐藏结果指针是否与返回方式一致。
 bool valid_function_abi(const FunctionABI &abi) {
@@ -316,6 +311,14 @@ IRFunctionId Module::add_function(std::string function_name,
     return function_id;
 }
 
+// 外部符号按名称懒创建；调用方保证同名符号约定一致且不发生碰撞。
+IRFunctionId Module::get_or_declare_external_function(const std::string &name,
+                                                       FunctionABI abi) {
+    if (const auto *existing = find_function(name))
+        return existing->id;
+    return add_function(name, std::move(abi), Linkage::External);
+}
+
 // 按名称查找函数；找不到时返回 nullptr，不自动创建新函数。
 Function *Module::find_function(const std::string &function_name) {
     const auto found = functions_by_name_.find(function_name);
@@ -326,11 +329,10 @@ const Function *Module::find_function(const std::string &function_name) const {
     const auto found = functions_by_name_.find(function_name);
     return found == functions_by_name_.end() ? nullptr : found->second;
 }
-// 检查 ID 中的模块编号、函数下标和表中记录，判断函数是否属于本模块。
+// 检查 ID 中的模块编号和函数下标，判断函数是否属于本模块。
 bool Module::contains(IRFunctionId function_id) const {
     return function_id.module == identity_ &&
-           function_id.index < functions_.size() &&
-           functions_[function_id.index]->id == function_id;
+           function_id.index < functions_.size();
 }
 // 投影一次字段或元素；不检查动态数组下标是否越界。
 bool valid_member_index(const Module &module, const StorageType &source_type,

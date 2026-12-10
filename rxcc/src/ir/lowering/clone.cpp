@@ -52,14 +52,13 @@ void GenerationContext::emit_clone_into(const ir::Operand &destination,
             const auto destination_data = vec_field_address(destination, VecField::Data);
             const auto destination_length = vec_field_address(destination, VecField::Length);
             const auto destination_capacity = vec_field_address(destination, VecField::Capacity);
-            const auto data = builder.load(ir::Type::Ptr, source_data, 4);
-            const auto length = builder.load(ir::Type::I32, source_length, 4);
+            const auto data = builder.load(ir::Type::Ptr, source_data);
+            const auto length = builder.load(ir::Type::I32, source_length);
             // 克隆只保留活动元素，新头的长度和容量都等于原长度。
             store_value(length, destination_length);
             store_value(length, destination_capacity);
 
-            const auto insertion = builder.insert_point();
-            auto &function = module.function(insertion->function);
+            auto &function = builder.current_function();
             const auto empty_block = function.add_block();
             const auto copy_block = function.add_block();
             const auto done_block = function.add_block();
@@ -108,22 +107,12 @@ void GenerationContext::emit_clone_into(const ir::Operand &destination,
             return;
         }
         case SemanticType::Kind::Array: {
-            if (type.length <= array_unroll_limit) {
-                for (uint64_t index = 0; index < type.length; ++index) {
-                    const auto element_index = ir::Operand::constant(ir::Type::I32, index);
-                    const auto destination_address =
-                        member_address(destination, type, element_index);
-                    const auto source_address = member_address(source, type, element_index);
-                    emit_clone_member(destination_address, source_address, *type.inner);
-                }
-            } else {
-                const auto loop = begin_runtime_loop(
-                    ir::Operand::constant(ir::Type::I32, type.length));
-                const auto destination_address = member_address(destination, type, loop.index);
-                const auto source_address = member_address(source, type, loop.index);
-                emit_clone_member(destination_address, source_address, *type.inner);
-                end_runtime_loop(loop);
-            }
+            const auto loop = begin_runtime_loop(
+                ir::Operand::constant(ir::Type::I32, type.length));
+            const auto destination_address = member_address(destination, type, loop.index);
+            const auto source_address = member_address(source, type, loop.index);
+            emit_clone_member(destination_address, source_address, *type.inner);
+            end_runtime_loop(loop);
             return;
         }
         case SemanticType::Kind::Never:

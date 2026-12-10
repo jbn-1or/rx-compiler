@@ -59,7 +59,7 @@ GenerationContext::emit_let(const LetStatement &statement) {
     } else {
         local_addresses_.emplace(binding, materialize_value(std::get<ir::Operand>(prepared)));
     }
-    return EmitResult{UnitResult{}};
+    return UnitResult{};
 }
 
 // 函数尾部和显式 return 只在转换记录的位置上有别。
@@ -82,8 +82,9 @@ GenerationContext::emit_return_value(const Expression *value, const UseSite &sit
     if (path_ended(result))
         return result;
 
-    if (function_result_pointer_)
-        store_prepared_value(*function_result_pointer_, result, *current_return_type_);
+    auto &function = builder.current_function();
+    if (function.abi.result_storage)
+        store_prepared_value(function.argument(0), result, *current_return_type_);
     if (const auto *operand = std::get_if<ir::Operand>(&result))
         builder.ret(*operand);
     else
@@ -111,17 +112,17 @@ GenerationContext::emit_assignment(const AssignmentExpression &expression) {
         if (!is_storable_value(*target.type))
             throw UnsupportedLowering("赋值目标类型 " + target.type->toString());
         store_prepared_value(target.address, right, *target.type);
-        return EmitResult{UnitResult{}};
+        return UnitResult{};
     }
     // 旧值必须在目标地址求值之后读取，不能复用检查阶段的任何缓存。
     const auto old_value = load_value(target.address, *target.type);
     // 直接标量 RHS 在求值时就已固定；共享引用此时才读取其目标。
     const auto &right_type = semantics.expressions.at(expression.right.get()).type;
-    const auto right_scalar = finish_scalar_operand(std::get<ir::Operand>(right), right_type);
+    const auto right_scalar = read_scalar_operand(std::get<ir::Operand>(right), right_type);
     const auto result = emit_binary_operation(*operation, *target.type, old_value,
                                               right_scalar);
     store_value(result, target.address);
-    return EmitResult{UnitResult{}};
+    return UnitResult{};
 }
 
 } // namespace rx

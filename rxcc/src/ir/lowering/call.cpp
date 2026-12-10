@@ -38,7 +38,7 @@ GenerationContext::emit_target_call(ir::IRFunctionId target,
     // 标量调用产生 SSA 值；unit 调用只有副作用。
     if (value)
         return EmitResult{*value};
-    return EmitResult{UnitResult{}};
+    return UnitResult{};
 }
 
 // 按语义记录生成用户函数或 I/O 调用，并返回值、unit 或已结束的路径。
@@ -74,16 +74,10 @@ EmitResult GenerationContext::evaluate_arguments_and_call(
         case BuiltinIO::PrintI32: name = "print_i32"; break;
         case BuiltinIO::PrintlnI32: name = "println_i32"; break;
         }
-        ir::IRFunctionId ir_target;
-        if (const auto *existing = module.find_function(name)) {
-            ir_target = existing->id;
-        } else {
-            const auto &signature = semantics.builtin_signatures.at(*builtin);
-            ir_target = module.add_function(name,
-                {signature.return_type.is_unit() ? ir::Type::Void : ir::Type::I32,
-                  std::vector<ir::Type>(signature.parameters.size(), ir::Type::I32)},
-                ir::Linkage::External);
-        }
+        const auto &signature = semantics.builtin_signatures.at(*builtin);
+        const auto ir_target = module.get_or_declare_external_function(name,
+            {signature.return_type.is_unit() ? ir::Type::Void : ir::Type::I32,
+             std::vector<ir::Type>(signature.parameters.size(), ir::Type::I32)});
         return emit_target_call(ir_target, prepared);
     }
     const auto &builtin = std::get<BuiltinCall>(target);

@@ -85,13 +85,13 @@ void add_storage(Module &module) {
     auto &function = module.function(id);
     builder.set_insert_point(function.add_block());
     const auto first = builder.entry_alloca(Type::I32, 4);
-    builder.store(Operand::constant(Type::I32, 1), first, 4);
-    const auto loaded = builder.load(Type::I32, first, 4);
+    builder.store(Operand::constant(Type::I32, 1), first);
+    const auto loaded = builder.load(Type::I32, first);
     const auto insertion = builder.insert_point();
     const auto second = builder.entry_alloca(Type::I32, 4);
     check(builder.insert_point() == insertion, "入口分配不得改变插入点");
-    builder.store(loaded, second, 4);
-    builder.ret(builder.load(Type::I32, second, 4));
+    builder.store(loaded, second);
+    builder.ret(builder.load(Type::I32, second));
 }
 
 // 把指针存入 slot 后读回，经调用返回原地址，再显式读取目标整数。
@@ -102,8 +102,8 @@ void add_pointer_storage(Module &module) {
     auto &roundtrip = module.function(id);
     builder.set_insert_point(roundtrip.add_block());
     const auto slot = builder.entry_alloca(Type::Ptr, 4);
-    builder.store(roundtrip.argument(0), slot, 4);
-    const auto loaded = builder.load(Type::Ptr, slot, 4);
+    builder.store(roundtrip.argument(0), slot);
+    const auto loaded = builder.load(Type::Ptr, slot);
     check(loaded.type == Type::Ptr, "读取 ptr slot 必须产生指针值");
     builder.ret(loaded);
 
@@ -112,10 +112,10 @@ void add_pointer_storage(Module &module) {
     auto &function = module.function(caller);
     builder.set_insert_point(function.add_block());
     const auto address = builder.entry_alloca(Type::I32, 4);
-    builder.store(Operand::constant(Type::I32, 42), address, 4);
+    builder.store(Operand::constant(Type::I32, 42), address);
     const auto returned = builder.call(id, {address});
     check(returned && returned->type == Type::Ptr, "ptr call 必须产生指针结果");
-    const auto value = builder.load(Type::I32, *returned, 4);
+    const auto value = builder.load(Type::I32, *returned);
     builder.ret(value);
 
     const auto &pointer_block = roundtrip.blocks[0];
@@ -141,8 +141,8 @@ void add_bool_scalar(Module &module) {
     builder.set_insert_point(function.add_block());
     const auto slot = builder.entry_alloca(Type::I8, 1);
     const auto byte = builder.zext(Type::I8, function.argument(0));
-    builder.store(byte, slot, 1);
-    const auto loaded = builder.load(Type::I8, slot, 1);
+    builder.store(byte, slot);
+    const auto loaded = builder.load(Type::I8, slot);
     const auto bit = builder.trunc(Type::I1, loaded);
     builder.ret(bit);
     const auto constant_id = module.add_function("bool_constant", {Type::I1, {}}, Linkage::Internal);
@@ -316,17 +316,17 @@ void add_dominance_loop(Module &module) {
 
     builder.set_insert_point(entry);
     const auto slot = builder.entry_alloca(Type::I32, 4);
-    builder.store(input, slot, 4);
+    builder.store(input, slot);
     builder.branch(setup);
     builder.set_insert_point(setup);
-    const auto saved = builder.load(Type::I32, slot, 4);
+    const auto saved = builder.load(Type::I32, slot);
     builder.branch(header);
     builder.set_insert_point(header);
-    const auto current = builder.load(Type::I32, slot, 4);
+    const auto current = builder.load(Type::I32, slot);
     const auto go = builder.compare(Comparison::NotEqual, current, zero);
     builder.conditional_branch(go, body, exit);
     builder.set_insert_point(body);
-    builder.store(builder.binary(BinaryOp::Subtract, saved, input), slot, 4);
+    builder.store(builder.binary(BinaryOp::Subtract, saved, input), slot);
     builder.branch(header);
     builder.set_insert_point(exit);
     builder.ret(saved);
@@ -384,8 +384,8 @@ rx::IRArtifact make_bool_driver() {
     auto &function = module.function(roundtrip);
     builder.set_insert_point(function.add_block());
     const auto slot = builder.entry_alloca(Type::I8, 1);
-    builder.store(builder.zext(Type::I8, function.argument(0)), slot, 1);
-    builder.ret(builder.trunc(Type::I1, builder.load(Type::I8, slot, 1)));
+    builder.store(builder.zext(Type::I8, function.argument(0)), slot);
+    builder.ret(builder.trunc(Type::I1, builder.load(Type::I8, slot)));
     const auto source =
         module.add_function("__rx_fn_0", {Type::Void, {}}, Linkage::Internal);
     builder.set_insert_point(module.function(source).add_block());
@@ -517,8 +517,8 @@ void check_aggregate_gep() {
     rejects([&] { builder.get_element_ptr(element, item, out_of_range); });
     rejects([&] { builder.get_element_ptr(element, item, index); });
     const auto field = builder.get_element_ptr(element, item, one);
-    builder.store(one, field, 4);
-    builder.ret(builder.load(Type::I32, field, 4));
+    builder.store(one, field);
+    builder.ret(builder.load(Type::I32, field));
     std::ostringstream text, diagnostics;
     check(artifact.verify_and_print(text, diagnostics) && diagnostics.str().empty(),
           "合法的两级投影必须通过自有检查");
@@ -629,10 +629,9 @@ void add_aggregate_calls(Module &module) {
         for (uint32_t field = 0; field < 2; ++field) {
             const auto member = Operand::constant(Type::I32, field);
             const auto type = field == 0 ? Type::I8 : Type::I32;
-            const uint32_t alignment = field == 0 ? 1 : 4;
             const auto from = builder.get_element_ptr(element, source, member);
             const auto to = builder.get_element_ptr(element, destination, member);
-            builder.store(builder.load(type, from, alignment), to, alignment);
+            builder.store(builder.load(type, from), to);
         }
     }
     builder.ret();
@@ -646,14 +645,14 @@ void add_aggregate_calls(Module &module) {
         const auto item = builder.get_element_ptr(array, source,
             Operand::constant(Type::I32, index));
         builder.store(Operand::constant(Type::I8, index),
-                      builder.get_element_ptr(element, item, zero), 1);
+                      builder.get_element_ptr(element, item, zero));
         builder.store(Operand::constant(Type::I32, 41 + index),
-                      builder.get_element_ptr(element, item, one), 4);
+                      builder.get_element_ptr(element, item, one));
     }
     builder.call(callee, {destination, source});
     const auto item = builder.get_element_ptr(array, destination, one);
     const auto field = builder.get_element_ptr(element, item, one);
-    builder.ret(builder.load(Type::I32, field, 4));
+    builder.ret(builder.load(Type::I32, field));
 }
 
 void check_invalid_models() {
@@ -714,7 +713,6 @@ void check_invalid_models() {
         load.result_type = Type::I1;
         function.value_types[load.result->index] = Type::I1;
     });
-    reject_model([](Module &m) { std::get<Store>(m.find_function("storage")->blocks[0].instructions[0].operation).alignment = 0; });
     reject_model([](Module &m) { m.find_function("external_io")->entry_allocas.push_back(m.find_function("storage")->entry_allocas[0]); });
     // 读取类型与值表不一致时拒绝，不从 opaque ptr 推断目标类型。
     reject_pointer_model([](Module &m) {
@@ -942,7 +940,7 @@ void run_tests() {
           "迟分配必须移到入口，保持原值编号和正文顺序");
     IRBuilder memory(storage.module());
     rejects([&] { memory.entry_alloca(Type::I32, 4); });
-    rejects([&] { memory.load(Type::I32, Operand::constant(Type::I32, 0), 4); });
+    rejects([&] { memory.load(Type::I32, Operand::constant(Type::I32, 0)); });
     const auto memory_id = storage.module().add_function("memory_errors", {Type::Void, {}}, Linkage::Internal);
     auto &memory_function = storage.module().function(memory_id);
     const auto block = memory_function.add_block();
@@ -955,19 +953,18 @@ void run_tests() {
     check(valid_storage(nested, 1), "嵌套数组仍可使用合法的非自然对齐");
     rejects([&] { memory.entry_alloca(nested, 3); });
     rejects([&] { memory.entry_alloca(StorageType::array_of(StorageType::array_of(Type::I1, 2), 3), 4); });
-    rejects([&] { memory.load(Type::Void, address, 4); });
-    rejects([&] { memory.load(Type::I32, Operand::constant(Type::I32, 0), 4); });
-    rejects([&] { memory.store(Operand::constant(Type::I1, 1), address, 4); });
-    rejects([&] { memory.store(Operand::constant(Type::I32, 1), address, 0); });
+    rejects([&] { memory.load(Type::Void, address); });
+    rejects([&] { memory.load(Type::I32, Operand::constant(Type::I32, 0)); });
+    rejects([&] { memory.store(Operand::constant(Type::I1, 1), address); });
     check(memory_function.value_types.size() == values && memory_function.entry_allocas.size() == 1 &&
               memory_function.blocks[0].instructions.empty() &&
               !memory_function.blocks[0].terminator && memory.insert_point() == block,
           "无效存储请求不得产生部分指令或改变状态");
     memory.ret();
-    rejects([&] { memory.store(Operand::constant(Type::I32, 1), address, 4); });
+    rejects([&] { memory.store(Operand::constant(Type::I32, 1), address); });
     memory.set_insert_point(block);
     rejects([&] { memory.entry_alloca(Type::I32, 4); });
-    rejects([&] { memory.load(Type::I32, address, 4); });
+    rejects([&] { memory.load(Type::I32, address); });
     auto pointers = make_module();
     add_pointer_storage(pointers.module());
     std::ostringstream pointer_text;

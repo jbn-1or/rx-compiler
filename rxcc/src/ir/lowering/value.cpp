@@ -97,7 +97,7 @@ void GenerationContext::store_value(const ir::Operand &value,
     const auto storage_type = ir::scalar_storage_type(value.type);
     const auto stored = storage_type == value.type
                             ? value : builder.zext(storage_type, value);
-    builder.store(stored, address, ir::scalar_layout(storage_type).alignment);
+    builder.store(stored, address);
 }
 
 // 按源类型选择要读回的计算值类型。
@@ -110,8 +110,7 @@ ir::Operand GenerationContext::load_value(const ir::Operand &address,
 ir::Operand GenerationContext::load_value(const ir::Operand &address,
                                            ir::Type value_type) {
     const auto storage_type = ir::scalar_storage_type(value_type);
-    const auto loaded = builder.load(storage_type, address,
-                                     ir::scalar_layout(storage_type).alignment);
+    const auto loaded = builder.load(storage_type, address);
     return storage_type == value_type ? loaded : builder.trunc(value_type, loaded);
 }
 

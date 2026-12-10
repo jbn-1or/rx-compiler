@@ -10,8 +10,8 @@ namespace rx {
 // 直接标量在自己的求值时刻就已经读出；共享引用只保留指针，
 // 要等所有操作数都求值后，真正执行运算前才读取目标。
 ir::Operand
-GenerationContext::finish_scalar_operand(ir::Operand value,
-                                         const SemanticType &type) {
+GenerationContext::read_scalar_operand(ir::Operand value,
+                                       const SemanticType &type) {
     // 排序允许多层引用；其他标量运算的层数限制已由 sema 检查。
     const SemanticType *current = &type;
     while (is_reference(*current)) {
@@ -53,9 +53,9 @@ GenerationContext::emit_binary(const BinaryExpression &expression,
         return right;
 
     const auto left_scalar =
-        finish_scalar_operand(std::get<ir::Operand>(left), left_type);
+        read_scalar_operand(std::get<ir::Operand>(left), left_type);
     const auto right_scalar =
-        finish_scalar_operand(std::get<ir::Operand>(right), right_type);
+        read_scalar_operand(std::get<ir::Operand>(right), right_type);
     const SemanticType *operand_type = &left_type;
     while (is_reference(*operand_type))
         operand_type = operand_type->inner.get();
@@ -120,11 +120,10 @@ ir::Operand GenerationContext::emit_binary_operation(
         const auto count = builder.binary(
             ir::BinaryOp::And, right,
             ir::Operand::constant(ir::Type::I32, 31));
-        const auto shift =
-            operation == BinaryOperator::ShiftLeft
-                ? ir::BinaryOp::ShiftLeft
-                : is_signed ? ir::BinaryOp::ArithmeticShiftRight
-                            : ir::BinaryOp::LogicalShiftRight;
+        auto shift = ir::BinaryOp::ShiftLeft;
+        if (operation == BinaryOperator::ShiftRight)
+            shift = is_signed ? ir::BinaryOp::ArithmeticShiftRight
+                              : ir::BinaryOp::LogicalShiftRight;
         return builder.binary(shift, left, count);
     }
     // 这些运算已由 emit_binary 单独分派。
@@ -150,7 +149,7 @@ GenerationContext::emit_unary(const UnaryExpression &expression) {
     auto operand = emit_value(*expression.operand);
     if (path_ended(operand))
         return operand;
-    const auto value = finish_scalar_operand(
+    const auto value = read_scalar_operand(
         std::get<ir::Operand>(operand), operand_type);
     // 语义阶段已保证取负结果为整数；按 32 位回绕用 0 减操作数，不附加不溢出承诺。
     if (expression.operation == UnaryOperator::Negative)

@@ -43,7 +43,7 @@ struct StorageType {
     StorageType() = default;
     // 创建给定标量种类的存储类型。
     static StorageType scalar(Type type);
-    // 从计算值类型构造标量存储类型；调用方需保证它是可存储的标量。
+    // 供现有构建目标使用；不改变传入的标量类型。
     StorageType(Type type);
     // 创建数组存储类型，元素类型和长度由调用方提供。
     static StorageType array_of(const StorageType &element, uint64_t length);
@@ -52,11 +52,8 @@ struct StorageType {
     // 创建固定大小的 Vec 头，不携带源元素类型。
     static StorageType vec();
 
-    // 按结构判断两个存储类型是否表示同一种存储布局。
-    bool same_type(const StorageType &other) const;
-    bool operator==(const StorageType &other) const { return same_type(other); }
-    // 标量存储类型与计算值类型比较，保持旧模型的自然调用方式。
-    bool operator==(Type scalar) const;
+    // 按类型结构比较；命名结构体以模块内下标区分。
+    bool operator==(const StorageType &other) const;
 };
 
 // 标量计算值使用的存储类型；i1 在内存中使用 i8。

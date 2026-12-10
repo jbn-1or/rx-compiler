@@ -26,7 +26,7 @@ void IRBuilder::set_insert_point(BlockId block_id) {
 }
 
 // 返回当前块所属的函数；没有选中块或块已有终结指令时报告错误。
-Function &IRBuilder::open_function() const {
+Function &IRBuilder::current_function() const {
     require(insertion_.has_value(), "IR 指令需要插入块");
     auto &function = module_.function(insertion_->function);
     require(!function.block(*insertion_).terminator, "IR 指令不能添加到已终结的块");
@@ -51,7 +51,7 @@ void IRBuilder::append_void(Function &function, Operation operation) {
 // 检查被调用函数是否存在、实参数量和类型是否匹配，再添加 call 指令。
 std::optional<Operand> IRBuilder::call(IRFunctionId function_id,
                                        std::vector<Operand> arguments) {
-    auto &function = open_function();
+    auto &function = current_function();
     const auto &callee_abi = module_.function(function_id).abi;
     require(arguments.size() == callee_abi.parameters.size(),
             "IR call 参数数量不匹配");
@@ -73,7 +73,7 @@ std::optional<Operand> IRBuilder::call(IRFunctionId function_id,
 
 // 在函数入口分配固定存储，返回可用于后续读写的地址。
 Operand IRBuilder::entry_alloca(StorageType storage_type, uint32_t alignment) {
-    auto &function = open_function();
+    auto &function = current_function();
     require(valid_storage(storage_type, alignment),
             "IR alloca 存储类型或对齐无效");
     // 单独保存入口分配，不改变当前插入点或正文中已有指令的顺序。
@@ -86,7 +86,7 @@ Operand IRBuilder::entry_alloca(StorageType storage_type, uint32_t alignment) {
 // 添加 GEP 指令；基址和成员下标都必须可用。
 Operand IRBuilder::get_element_ptr(StorageType source_type, Operand base,
                                   Operand member_index) {
-    auto &function = open_function();
+    auto &function = current_function();
     require_operand(function, base);
     require(base.type == Type::Ptr, "IR getelementptr 基址必须为 ptr");
     require_operand(function, member_index);
@@ -96,32 +96,29 @@ Operand IRBuilder::get_element_ptr(StorageType source_type, Operand base,
 }
 
 // 从地址读取指定存储类型的值，并为读取结果分配值 ID。
-Operand IRBuilder::load(Type storage_type, Operand address,
-                        uint32_t alignment) {
-    auto &function = open_function();
-    require(valid_storage(storage_type, alignment),
-            "IR load 存储类型或对齐无效");
+Operand IRBuilder::load(Type storage_type, Operand address) {
+    auto &function = current_function();
+    require(valid_storage(storage_type), "IR load 存储类型无效");
     // 不透明指针不包含存储类型，必须分别检查显式类型和地址。
     require_operand(function, address);
     require(address.type == Type::Ptr, "IR load 地址必须为 ptr");
-    return append_value(function, storage_type, Load{address, alignment});
+    return append_value(function, storage_type, Load{address});
 }
 
 // 按值本身的类型写入地址；store 不产生结果值。
-void IRBuilder::store(Operand value, Operand address, uint32_t alignment) {
-    auto &function = open_function();
-    require(valid_storage(value.type, alignment),
-            "IR store 存储类型或对齐无效");
+void IRBuilder::store(Operand value, Operand address) {
+    auto &function = current_function();
+    require(valid_storage(value.type), "IR store 存储类型无效");
     // 所有检查先于发射，失败时不会向块中追加部分指令。
     require_operand(function, value);
     require_operand(function, address);
     require(address.type == Type::Ptr, "IR store 地址必须为 ptr");
-    append_void(function, Store{value, address, alignment});
+    append_void(function, Store{value, address});
 }
 
 // 添加二元运算；两侧类型必须相同，并且是该指令允许的 i1/i32。
 Operand IRBuilder::binary(BinaryOp operation, Operand left, Operand right) {
-    auto &function = open_function();
+    auto &function = current_function();
     require_operand(function, left);
     require_operand(function, right);
     require(left.type == right.type &&
@@ -133,7 +130,7 @@ Operand IRBuilder::binary(BinaryOp operation, Operand left, Operand right) {
 // 添加比较指令；两侧类型相同，结果固定为 i1，谓词必须适合该类型。
 Operand IRBuilder::compare(Comparison comparison, Operand left,
                            Operand right) {
-    auto &function = open_function();
+    auto &function = current_function();
     require_operand(function, left);
     require_operand(function, right);
     require(left.type == right.type &&
@@ -144,7 +141,7 @@ Operand IRBuilder::compare(Comparison comparison, Operand left,
 
 // 只允许把较窄整数无符号扩展成较宽整数，失败时不改变块或值表。
 Operand IRBuilder::zext(Type target_type, Operand value) {
-    auto &function = open_function();
+    auto &function = current_function();
     require_operand(function, value);
     // 位宽必须严格变大，例如 i1→i8、i1→i32 或 i8→i32。
     require(is_narrower_integer(value.type, target_type),
@@ -154,7 +151,7 @@ Operand IRBuilder::zext(Type target_type, Operand value) {
 
 // 只允许把较宽整数截断成较窄整数，失败时不改变块或值表。
 Operand IRBuilder::trunc(Type target_type, Operand value) {
-    auto &function = open_function();
+    auto &function = current_function();
     require_operand(function, value);
     // 源和目标都必须是整数，且位宽严格变小；非整数的位宽 0 不能当作窄整数。
     require(is_narrower_integer(target_type, value.type),
@@ -178,7 +175,7 @@ void IRBuilder::terminate(Function &function, Terminator terminator) {
 
 // 检查返回值是否匹配函数返回类型，再添加 ret void 或带值的 ret 指令。
 void IRBuilder::ret(std::optional<Operand> value) {
-    auto &function = open_function();
+    auto &function = current_function();
     const auto result = function.abi.result;
     // 有返回值时先检查它属于当前函数，再比较类型是否匹配。
     if (value)
@@ -190,7 +187,7 @@ void IRBuilder::ret(std::optional<Operand> value) {
 
 // 添加无条件跳转；检查目标后关闭当前插入点。
 void IRBuilder::branch(BlockId target) {
-    auto &function = open_function();
+    auto &function = current_function();
     require_target(function, target);
     terminate(function, Branch{target});
 }
@@ -198,7 +195,7 @@ void IRBuilder::branch(BlockId target) {
 // 添加条件跳转；条件和两个目标都先检查，失败时不修改当前块。
 void IRBuilder::conditional_branch(Operand condition, BlockId when_true,
                             BlockId when_false) {
-    auto &function = open_function();
+    auto &function = current_function();
     require_operand(function, condition);
     require(condition.type == Type::I1, "IR condbr 条件必须为 i1");
     require_target(function, when_true);

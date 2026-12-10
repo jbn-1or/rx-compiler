@@ -115,7 +115,7 @@ EmitResult GenerationContext::read_stored_value(
         if (origin == StorageOrigin::SourcePlace) {
             const auto snapshot =
                 allocate_storage_slot(ir::storage_type_of(type));
-            copy_value(snapshot, address, type);
+            copy_aggregate(snapshot, address, type);
             return AggregateValue{snapshot};
         }
         return AggregateValue{address};
@@ -132,7 +132,7 @@ void GenerationContext::store_prepared_value(const ir::Operand &destination,
         return;
     }
     if (const auto *aggregate = std::get_if<AggregateValue>(&prepared)) {
-        copy_value(destination, aggregate->address, type);
+        copy_aggregate(destination, aggregate->address, type);
         return;
     }
     if (std::holds_alternative<UnitResult>(prepared))
@@ -140,42 +140,23 @@ void GenerationContext::store_prepared_value(const ir::Operand &destination,
     throw std::logic_error("已结束的路径不能写入聚合目标");
 }
 
-// 标量直接读取和写入；聚合一次搬运完整布局，Vec 的布局只包含头。
-void GenerationContext::copy_value(const ir::Operand &destination,
-                                   const ir::Operand &source,
-                                   const SemanticType &type) {
-    switch (type.kind) {
-        case SemanticType::Kind::Unit:
-            return;
-        case SemanticType::Kind::Int:
-        case SemanticType::Kind::Bool:
-        case SemanticType::Kind::Reference:
-        case SemanticType::Kind::Box: {
-            store_value(load_value(source, type), destination);
-            return;
-        }
-        case SemanticType::Kind::Struct:
-        case SemanticType::Kind::Array:
-        case SemanticType::Kind::Vec: {
-            const auto size = layout_service.layout(ir::storage_type_of(type)).size;
-            // 零大小值不访问地址，也不需要调用运行时。
-            if (size == 0)
-                return;
-            ir::IRFunctionId move;
-            if (const auto *existing = module.find_function("memmove"))
-                move = existing->id;
-            else
-                move = module.add_function("memmove",
-                    {ir::Type::Ptr, {ir::Type::Ptr, ir::Type::Ptr, ir::Type::I32}},
-                    ir::Linkage::External);
-            builder.call(move, {destination, source,
-                                ir::Operand::constant(ir::Type::I32, size)});
-            return;
-        }
-        case SemanticType::Kind::Never:
-        case SemanticType::Kind::Error:
-            throw std::logic_error("发散或错误类型没有聚合值");
-    }
+// 聚合一次搬运完整布局，Vec 的布局只包含头。
+void GenerationContext::copy_aggregate(const ir::Operand &destination,
+                                       const ir::Operand &source,
+                                       const SemanticType &type) {
+    const auto size = layout_service.layout(ir::storage_type_of(type)).size;
+    // 零大小值不访问地址，也不需要调用运行时。
+    if (size == 0)
+        return;
+    move_bytes(destination, source, ir::Operand::constant(ir::Type::I32, size));
+}
+
+// 调用运行时搬运非空字节；调用方负责跳过空范围。
+void GenerationContext::move_bytes(const ir::Operand &destination,
+                                   const ir::Operand &source, ir::Operand size) {
+    const auto memmove_function = module.get_or_declare_external_function(
+        "memmove", {ir::Type::Ptr, {ir::Type::Ptr, ir::Type::Ptr, ir::Type::I32}});
+    builder.call(memmove_function, {destination, source, size});
 }
 
 // 用同一种 GEP 写法取得数组元素或结构体字段的地址。
@@ -188,17 +169,10 @@ ir::Operand GenerationContext::member_address(
 void GenerationContext::fill_array(const ir::Operand &address,
                                     const SemanticType &type,
                                     const EmitResult &value) {
-    if (type.length <= array_unroll_limit) {
-        for (uint64_t index = 0; index < type.length; ++index) {
-            const auto element_address = member_address(address, type, index_constant(index));
-            store_prepared_value(element_address, value, *type.inner);
-        }
-    } else {
-        const auto loop = begin_runtime_loop(index_constant(type.length));
-        const auto element_address = member_address(address, type, loop.index);
-        store_prepared_value(element_address, value, *type.inner);
-        end_runtime_loop(loop);
-    }
+    const auto loop = begin_runtime_loop(index_constant(type.length));
+    const auto element_address = member_address(address, type, loop.index);
+    store_prepared_value(element_address, value, *type.inner);
+    end_runtime_loop(loop);
 }
 
 } // namespace rx

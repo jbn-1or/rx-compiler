@@ -30,6 +30,7 @@ chats/
 
 /rxcc/tests/*
 !/rxcc/tests/ir/
+!/rxcc/tests/codegen/
 !/rxcc/tests/run_ir.py
 !/rxcc/tests/semantic_invariants.cpp
 /tests

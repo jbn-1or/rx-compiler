@@ -1,0 +1,10 @@
+[
+  {
+    "source": "../../ir/p02/empty_main.rx",
+    "stage": "codegen",
+    "compilation_success": true,
+    "description": "空源入口经机器 main 调用并正常退出",
+    "metadata": { "testpoint": "C1-01", "requires": "C1", "codegen_status": "planned" },
+    "io": [{ "input": null, "output": "../../ir/p02/empty_main.out" }]
+  }
+]

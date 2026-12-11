@@ -1,0 +1,9 @@
+[
+  {"source":"add_input.rx","stage":"codegen","compilation_success":true,"io":[{"input":"add_input.in","output":"add_input.out"}],"metadata":{"testpoint":"C5-01","requires":"C5.1","codegen_status":"planned"}},
+  {"source":"../../ir/p04/wrapping.rx","stage":"codegen","compilation_success":true,"io":[{"input":null,"output":"../../ir/p04/wrapping.out"}],"metadata":{"testpoint":"C5-02","requires":"C5.2","codegen_status":"planned"}},
+  {"source":"../../ir/p04/division.rx","stage":"codegen","compilation_success":true,"io":[{"input":null,"output":"../../ir/p04/division.out"}],"metadata":{"testpoint":"C5-02","requires":"C5.2","codegen_status":"planned"}},
+  {"source":"../../ir/p04/bitwise.rx","stage":"codegen","compilation_success":true,"io":[{"input":null,"output":"../../ir/p04/bitwise.out"}],"metadata":{"testpoint":"C5-07","requires":"C5.3","codegen_status":"planned"}},
+  {"source":"../../ir/p04/shifts.rx","stage":"codegen","compilation_success":true,"io":[{"input":null,"output":"../../ir/p04/shifts.out"}],"metadata":{"testpoint":"C5-03","requires":"C5.2","codegen_status":"planned"}},
+  {"source":"../../ir/p04/comparison.rx","stage":"codegen","compilation_success":true,"io":[{"input":null,"output":"../../ir/p04/comparison.out"}],"metadata":{"testpoint":"C5-04","requires":"C5.3","codegen_status":"planned"}},
+  {"source":"compare_input.rx","stage":"codegen","compilation_success":true,"io":[{"input":"negative.in","output":"one.out"},{"input":"positive.in","output":"zero.out"}],"metadata":{"testpoint":"C5-05","requires":"C5.3","codegen_status":"planned"}}
+]

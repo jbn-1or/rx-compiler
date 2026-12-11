@@ -1,0 +1,2 @@
+// Keep the high bit set when passing an immediate as i32.
+fn main() { println_i32(2147483648u32 as i32); }

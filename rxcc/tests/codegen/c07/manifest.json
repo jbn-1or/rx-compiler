@@ -1,0 +1,5 @@
+[
+  {"source":"fact.rx","stage":"codegen","compilation_success":true,"io":[{"input":null,"output":"fact.out"}],"metadata":{"testpoint":"C7-01","requires":"C7.1","codegen_status":"planned"}},
+  {"source":"../../ir/p11/recursive_frames.rx","stage":"codegen","compilation_success":true,"io":[{"input":null,"output":"../../ir/p11/recursive_frames.out"}],"metadata":{"testpoint":"C7-01","requires":"C7.1","codegen_status":"planned"}},
+  {"source":"stack_args.rx","stage":"codegen","compilation_success":true,"io":[{"input":null,"output":"stack_args.out"}],"metadata":{"testpoint":"C7-02","requires":"C7.2","codegen_status":"planned"}}
+]

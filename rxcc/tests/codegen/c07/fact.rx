@@ -1,0 +1,5 @@
+fn fact(n: i32) -> i32 {
+    if n == 0 { return 1; }
+    n * fact(n - 1)
+}
+fn main() { println_i32(fact(5)); }

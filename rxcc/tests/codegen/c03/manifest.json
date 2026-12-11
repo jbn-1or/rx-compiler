@@ -1,0 +1,18 @@
+[
+  {
+    "source": "local_rw.rx",
+    "stage": "codegen",
+    "compilation_success": true,
+    "description": "同一个对象初始化、读取、覆写后再读取",
+    "metadata": { "testpoint": "C3-02", "requires": "C3", "codegen_status": "planned" },
+    "io": [{ "input": null, "output": "local_rw.out" }]
+  },
+  {
+    "source": "alias_rw.rx",
+    "stage": "codegen",
+    "compilation_success": true,
+    "description": "通过指针写入只改变目标对象",
+    "metadata": { "testpoint": "C3-03", "requires": "C3", "codegen_status": "planned" },
+    "io": [{ "input": null, "output": "alias_rw.out" }]
+  }
+]

@@ -1,0 +1,8 @@
+// Use distinct values to distinguish register argument positions.
+fn second(a: i32, b: i32) -> i32 { b }
+fn eighth(a: i32, b: i32, c: i32, d: i32, e: i32, f: i32, g: i32, h: i32) -> i32 { h }
+
+fn main() {
+    println_i32(second(1, get_i32()));
+    println_i32(eighth(1, 2, 3, 4, 5, 6, 7, 8));
+}

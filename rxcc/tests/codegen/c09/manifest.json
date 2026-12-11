@@ -1,0 +1,5 @@
+[
+  {"source":"../../ir/p11/loop_storage.rx","stage":"codegen","compilation_success":true,"io":[{"input":null,"output":"../../ir/p11/loop_storage.out"}],"metadata":{"testpoint":"C9-07","requires":"C9.3","codegen_status":"planned"}},
+  {"source":"../../ir/p11/recursive_frames.rx","stage":"codegen","compilation_success":true,"io":[{"input":null,"output":"../../ir/p11/recursive_frames.out"}],"metadata":{"testpoint":"C9-07","requires":"C9.3","codegen_status":"planned"}},
+  {"source":"../../ir/p11/mixed_pipeline.rx","stage":"codegen","compilation_success":true,"io":[{"input":null,"output":"../../ir/p11/mixed_pipeline.out"}],"metadata":{"testpoint":"C9-08","requires":"C9.3","codegen_status":"planned"}}
+]

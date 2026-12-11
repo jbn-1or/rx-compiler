@@ -1,0 +1,3 @@
+fn main() {
+    if get_i32() == 0 { println_i32(10); } else { println_i32(20); }
+}

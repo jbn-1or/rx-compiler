@@ -1,0 +1,18 @@
+[
+  {
+    "source": "register_args.rx",
+    "stage": "codegen",
+    "compilation_success": true,
+    "description": "直接返回第 2 个和第 8 个寄存器实参",
+    "metadata": { "testpoint": "C4-02", "requires": "C4", "codegen_status": "planned" },
+    "io": [{ "input": "register_args.in", "output": "register_args.out" }]
+  },
+  {
+    "source": "../../ir/p03/scalar_calls.rx",
+    "stage": "codegen",
+    "compilation_success": true,
+    "description": "带可观察标记的连续调用和直接返回",
+    "metadata": { "testpoint": "C4-03", "requires": "C4", "codegen_status": "planned" },
+    "io": [{ "input": null, "output": "../../ir/p03/scalar_calls.out" }]
+  }
+]

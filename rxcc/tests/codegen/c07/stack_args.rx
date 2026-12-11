@@ -1,0 +1,6 @@
+fn ninth(a: i32, b: i32, c: i32, d: i32, e: i32, f: i32, g: i32, h: i32, i: i32) -> i32 { a + i }
+fn tenth(a: i32, b: i32, c: i32, d: i32, e: i32, f: i32, g: i32, h: i32, i: i32, j: i32) -> i32 { a + i * 10 + j }
+fn main() {
+    println_i32(ninth(1, 2, 3, 4, 5, 6, 7, 8, 41));
+    println_i32(tenth(1, 2, 3, 4, 5, 6, 7, 8, 9, 10));
+}

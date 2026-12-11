@@ -1,0 +1,5 @@
+// Exercise a branch without requiring a conditional branch.
+fn main() {
+    loop { break; }
+    println_i32(42);
+}

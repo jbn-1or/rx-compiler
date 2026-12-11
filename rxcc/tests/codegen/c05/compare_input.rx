@@ -1,0 +1,1 @@
+fn main() { let b = get_i32() < 0; println_i32(b as i32); }

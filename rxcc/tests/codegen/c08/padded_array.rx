@@ -1,0 +1,8 @@
+#[derive(Clone, Copy)]
+struct Record { value: i32, flag: bool }
+fn main() {
+    let a = [Record { value: 11, flag: false }, Record { value: 42, flag: true }];
+    let i = get_i32() as usize;
+    println_i32(a[i].value);
+    println_i32(a[i].flag as i32);
+}

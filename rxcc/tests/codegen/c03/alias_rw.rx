@@ -1,0 +1,9 @@
+// A write through a reference must leave the other object unchanged.
+fn main() {
+    let mut x = 41;
+    let y = 7;
+    let p = &mut x;
+    *p = 42;
+    println_i32(x);
+    println_i32(y);
+}

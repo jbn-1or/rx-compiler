@@ -1,0 +1,7 @@
+[
+  {"source":"array_index.rx","stage":"codegen","compilation_success":true,"io":[{"input":"one.in","output":"twenty.out"}],"metadata":{"testpoint":"C8-01","requires":"C8.1","codegen_status":"planned"}},
+  {"source":"padded_array.rx","stage":"codegen","compilation_success":true,"io":[{"input":"one.in","output":"padded_array.out"}],"metadata":{"testpoint":"C8-03","requires":"C8.2","codegen_status":"planned"}},
+  {"source":"../../ir/p09/vec_remove.rx","stage":"codegen","compilation_success":true,"io":[{"input":null,"output":"../../ir/p09/vec_remove.out"}],"metadata":{"testpoint":"C8-05","requires":"C8.3","codegen_status":"planned"}},
+  {"source":"../../ir/p07/aggregate_calls.rx","stage":"codegen","compilation_success":true,"io":[{"input":null,"output":"../../ir/p07/aggregate_calls.out"}],"metadata":{"testpoint":"C8-06","requires":"C8.2","codegen_status":"planned"}},
+  {"source":"../../ir/p07/copy_values.rx","stage":"codegen","compilation_success":true,"io":[{"input":null,"output":"../../ir/p07/copy_values.out"}],"metadata":{"testpoint":"C8-06","requires":"C8.2","codegen_status":"planned"}}
+]

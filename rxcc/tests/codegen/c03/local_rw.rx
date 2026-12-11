@@ -1,0 +1,7 @@
+// Read the same stack object before and after updating it.
+fn main() {
+    let mut x = 41;
+    println_i32(x);
+    x = 42;
+    println_i32(x);
+}

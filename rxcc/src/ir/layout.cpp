@@ -150,7 +150,8 @@ const Layout &LayoutService::struct_layout(std::size_t index) {
         result.alignment = std::max(result.alignment, field_layout.alignment);
     }
     result.size = align_up(end, result.alignment);
-    return structures_.emplace(index, std::move(result)).first->second;
+    const auto inserted = structures_.emplace(index, std::move(result));
+    return inserted.first->second;
 }
 
 // 把源类型映射为存储类型；引用、Box 和 Vec 都不展开目标/元素布局。

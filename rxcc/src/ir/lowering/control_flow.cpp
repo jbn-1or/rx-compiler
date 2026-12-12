@@ -7,19 +7,27 @@
 
 namespace rx {
 
+// 正常结果被消费时才需要存储；不支持的结果类型仍要明确报告。
+std::optional<Place> GenerationContext::make_control_result(
+    const ExpressionResult &record, ResultUse use,
+    std::optional<ir::Operand> destination, const char *kind) {
+    const auto &type = record.type;
+    if (use == ResultUse::Discard || record.diverges || type.is_unit())
+        return std::nullopt;
+    if (!is_storable_value(type))
+        throw UnsupportedLowering(std::string(kind) + " 结果类型 " + type.toString());
+    const auto address = allocate_storage_slot(ir::storage_type_of(type), destination);
+    return Place{address, &type};
+}
+
 // 条件只求值一次，只有正常完成的分支才能进入汇合块。
 // 调用方需要数据时，正常分支先按 sema 的计划转换，再写入共同的结果 slot。
 EmitResult
 GenerationContext::emit_if(const IfExpression &expression,
-                           ResultUse use) {
+                           ResultUse use, std::optional<ir::Operand> destination) {
     const auto &record = semantics.expressions.at(&expression);
-    const auto &result_type = record.type;
-    const bool needs_value = use == ResultUse::Value &&
-                             !record.diverges && !result_type.is_unit();
-    if (needs_value && !is_storable_value(result_type))
-        throw UnsupportedLowering("if 结果类型 " + result_type.toString());
     // 条件在当前块求值一次；条件自身提前 return 时，整个 if 不再发射。
-    auto condition_result = emit_value(*expression.condition);
+    auto condition_result = emit_expression(*expression.condition);
     if (path_ended(condition_result))
         return condition_result;
     // 语义检查保证 if 条件是 bool，这里直接取它对应的 i1 计算值。
@@ -28,10 +36,7 @@ GenerationContext::emit_if(const IfExpression &expression,
     // 条件可能包含嵌套控制流，插入点在求值后以 builder 记录的当前块为准。
     auto &function = builder.current_function();
 
-    std::optional<ir::Operand> result_slot;
-    if (needs_value)
-        result_slot = allocate_storage_slot(
-            ir::storage_type_of(result_type));
+    const auto result_slot = make_control_result(record, use, destination, "if");
 
     // 无 else 时，false 边直接进入 merge；否则等第一条正常路径再创建 merge。
     const auto then_block = function.add_block();
@@ -46,12 +51,11 @@ GenerationContext::emit_if(const IfExpression &expression,
                                  std::size_t index) {
         builder.set_insert_point(block);
         auto result = result_slot
-            ? emit_prepared_value(branch, {&expression, UseKind::IfBranch, index})
+            ? emit_prepared_value(branch, {&expression, UseKind::IfBranch, index},
+                                  result_slot)
             : emit_discarded_expression(branch);
         if (path_ended(result))
             return;
-        if (result_slot)
-            store_prepared_value(*result_slot, result, result_type);
         if (!merge_block)
             merge_block = function.add_block();
         builder.branch(*merge_block);
@@ -66,7 +70,8 @@ GenerationContext::emit_if(const IfExpression &expression,
         return PathEnded{};
     builder.set_insert_point(*merge_block);
     if (result_slot)
-        return read_stored_value(*result_slot, result_type, StorageOrigin::PrivateSlot);
+        return read_stored_value(result_slot->address, *result_slot->type,
+                                 StorageOrigin::PrivateSlot);
     return UnitResult{};
 }
 
@@ -79,7 +84,7 @@ GenerationContext::emit_logical(const BinaryExpression &expression,
         expression.operation == BinaryOperator::LogicalAnd;
 
     // 左侧总是先求值；左侧提前 return 时，右侧和外层都不能继续发射。
-    auto left_result = emit_value(*expression.left);
+    auto left_result = emit_expression(*expression.left);
     if (path_ended(left_result))
         return left_result;
     const auto left_value = std::get<ir::Operand>(left_result);
@@ -134,7 +139,7 @@ GenerationContext::emit_while(const WhileExpression &expression) {
     builder.branch(condition_block);
 
     builder.set_insert_point(condition_block);
-    auto condition_result = emit_value(*expression.condition);
+    auto condition_result = emit_expression(*expression.condition);
     // 条件自身提前 return 时，循环没有正常进入 body 或 exit 的路径。
     if (path_ended(condition_result))
         return condition_result;
@@ -164,16 +169,10 @@ GenerationContext::emit_while(const WhileExpression &expression) {
 // exit 块只在首次遇到正常 break 时创建；完全没有正常 break 时循环不会退出。
 EmitResult
 GenerationContext::emit_loop(const LoopExpression &expression,
-                             ResultUse use) {
+                             ResultUse use, std::optional<ir::Operand> destination) {
     const auto &record = semantics.expressions.at(&expression);
-    const auto &result_type = record.type;
     // 只有调用方要消费 break 的值时才分配结果槽。
-    std::optional<Place> result;
-    if (use == ResultUse::Value && !record.diverges && !result_type.is_unit()) {
-        if (!is_storable_value(result_type))
-            throw UnsupportedLowering("loop 结果类型 " + result_type.toString());
-        result = Place{allocate_storage_slot(ir::storage_type_of(result_type)), &result_type};
-    }
+    const auto result = make_control_result(record, use, destination, "loop");
 
     auto &function = builder.current_function();
 
@@ -207,12 +206,11 @@ GenerationContext::emit_break(const BreakExpression &expression) {
     const auto result = loop_frames_.back().result;
     if (expression.value) {
         auto prepared = result
-            ? emit_prepared_value(*expression.value, {&expression, UseKind::BreakValue, 0})
+            ? emit_prepared_value(*expression.value, {&expression, UseKind::BreakValue, 0},
+                                  result)
             : emit_discarded_expression(*expression.value);
         if (path_ended(prepared))
             return prepared;
-        if (result)
-            store_prepared_value(result->address, prepared, *result->type);
     }
 
     // 子表达式的嵌套帧已弹出，首次正常 break 才创建出口。

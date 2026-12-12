@@ -14,10 +14,10 @@ bool is_reference(const SemanticType &type);
 
 // 判断源类型是否是可按布局存放和搬运的聚合值：结构体、固定数组或 Vec 头。
 bool is_aggregate_value(const SemanticType &type);
-// 局部存储和函数签名共用：标量、结构体、数组、Vec 头，以及指向这些类型的引用链。
+// 局部存储和函数签名共用：标量、聚合、Box，以及指向受支持类型的引用链。
 bool is_storable_value(const SemanticType &type);
 
-// 计算普通值使用的 IR 类型：标量沿用标量映射，引用统一为 ptr。
+// 计算普通值使用的 IR 类型：bool 为 i1，整数为 i32，引用和 Box 为 ptr。
 ir::Type lower_value_type(const SemanticType &type);
 
 } // namespace rx

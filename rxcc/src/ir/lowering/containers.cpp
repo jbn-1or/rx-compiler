@@ -51,12 +51,12 @@ void GenerationContext::grow_vec_buffer(const SemanticType &element_type, ir::Op
     // 零大小元素仍可生成 IR；用 1 作除数只为计算容量上限，不改变实际元素大小。
     const auto element_stride = std::max(element_layout.size, uint32_t{1});
     const auto max_capacity = std::numeric_limits<uint32_t>::max() / element_stride;
-    // 调用方只在长度等于容量时进入增长块。
-    const auto has_capacity = builder.compare(ir::Comparison::NotEqual, length, zero);
+    // 进入增长块时长度等于容量，因此非空既表示可尝试翻倍，也表示有旧元素要搬运。
+    const auto has_elements = builder.compare(ir::Comparison::NotEqual, length, zero);
     const auto doubled_size_fits = builder.compare(
         ir::Comparison::UnsignedLessThanOrEqual, length,
         ir::Operand::constant(ir::Type::I32, max_capacity / 2));
-    const auto can_double = builder.binary(ir::BinaryOp::And, has_capacity, doubled_size_fits);
+    const auto can_double = builder.binary(ir::BinaryOp::And, has_elements, doubled_size_fits);
     // 默认只增加一个元素；已有缓冲区且翻倍不溢出时才覆盖默认值。
     const auto capacity_slot = allocate_slot(ir::Type::I32);
     builder.store(next_length, capacity_slot);
@@ -81,7 +81,6 @@ void GenerationContext::grow_vec_buffer(const SemanticType &element_type, ir::Op
     if (element_layout.size != 0) {
         const auto copy_block = function.add_block();
         const auto copied_block = function.add_block();
-        const auto has_elements = builder.compare(ir::Comparison::NotEqual, length, zero);
         builder.conditional_branch(has_elements, copy_block, copied_block);
         builder.set_insert_point(copy_block);
         const auto copy_bytes = builder.binary(
@@ -152,11 +151,12 @@ EmitResult GenerationContext::emit_vec_remove(const SemanticType &vec_type,
         // 空后缀不计算尾后源地址，也不调用 memmove。
         builder.set_insert_point(shift_block);
         const auto suffix_start = builder.binary(ir::BinaryOp::Add, index, one);
-        const auto source = vec_element_address(data, element_type, suffix_start);
-        const auto bytes = builder.binary(
+        const auto suffix_address = vec_element_address(data, element_type, suffix_start);
+        const auto suffix_bytes = builder.binary(
             ir::BinaryOp::Multiply, suffix_count,
             ir::Operand::constant(ir::Type::I32, element_layout.size));
-        move_bytes(removed_address, source, bytes);
+        // 源和目标可能重叠，必须用支持重叠的搬运方式。
+        move_bytes(removed_address, suffix_address, suffix_bytes);
         builder.branch(done_block);
         builder.set_insert_point(done_block);
     }
@@ -169,19 +169,17 @@ EmitResult GenerationContext::emit_vec_remove(const SemanticType &vec_type,
 EmitResult GenerationContext::emit_vec_new() {
     const auto address = allocate_storage_slot(ir::StorageType::vec());
     const auto zero = ir::Operand::constant(ir::Type::I32, 0);
-    const auto data_address = vec_field_address(address, VecField::Data);
-    builder.store(ir::Operand::constant(ir::Type::Ptr, 0), data_address);
-    const auto length_address = vec_field_address(address, VecField::Length);
-    builder.store(zero, length_address);
-    const auto capacity_address = vec_field_address(address, VecField::Capacity);
-    builder.store(zero, capacity_address);
+    builder.store(ir::Operand::constant(ir::Type::Ptr, 0),
+                  vec_field_address(address, VecField::Data));
+    builder.store(zero, vec_field_address(address, VecField::Length));
+    builder.store(zero, vec_field_address(address, VecField::Capacity));
     return AggregateValue{address};
 }
 
 // len 读取长度，is_empty 判断长度是否为零。
 EmitResult GenerationContext::emit_vec_query(BuiltinCallKind kind, ir::Operand header) {
-    const auto length_address = vec_field_address(header, VecField::Length);
-    const auto length = builder.load(ir::Type::I32, length_address);
+    const auto length = builder.load(ir::Type::I32,
+                                     vec_field_address(header, VecField::Length));
     if (kind == BuiltinCallKind::VecLen)
         return length;
     const auto zero = ir::Operand::constant(ir::Type::I32, 0);

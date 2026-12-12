@@ -195,6 +195,34 @@ void check_discarded_places() {
         }
 }
 
+// 分别检查 if 和 break 的大数组结果，不能因多余快照耗尽 1 MiB 栈。
+void check_aggregate_control_flow_storage() {
+    for (const std::string source : {
+             R"(fn main() {
+                 let a = [7i32; 70000];
+                 let mut b = if get_i32() == 0 { a } else { [8i32; 70000] };
+                 b[0] += 1;
+                 println_i32(a[0]); println_i32(b[0]);
+             })",
+             R"(fn main() {
+                 let a = [7i32; 90000];
+                 let b = loop { break a; };
+                 println_i32(b[0]);
+             })",
+         }) {
+        const auto crate = parse_crate(source);
+        const auto sema = analyze(*crate);
+        const auto artifact = generate(sema);
+        const auto &module = artifact.module();
+        const auto &function = *module.find_function(rx::source_function_name(*sema.main_function));
+        LayoutService layouts(module);
+        uint64_t bytes = 0;
+        for (const auto &allocation : function.entry_allocas)
+            bytes += layouts.layout(allocation.storage_type).size;
+        check(bytes < 1024 * 1024, "控制流聚合结果的固定存储不能达到 1 MiB");
+    }
+}
+
 // 复制引用字段只能搬运引用本身，不能读取引用目标或克隆它。
 void check_shallow_reference_copy() {
     const auto crate = parse_crate(R"(
@@ -3079,6 +3107,7 @@ void run_tests() {
     check_repeat_reference_conversion();
     check_small_array_loops();
     check_discarded_places();
+    check_aggregate_control_flow_storage();
     check_shallow_reference_copy();
     check_empty_aggregate_copy();
     check_aggregate_call_abi();

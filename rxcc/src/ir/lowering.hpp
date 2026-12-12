@@ -33,11 +33,12 @@ class IRBuilder;
 class Module;
 } // namespace ir
 
-// 已经求得的独立聚合值；address 是入口分配的值存储，不等同于源变量的 place。
+// 已经求得的独立聚合值，内容保存在 address 指向的存储中。
+// 这块存储可以是当前函数分配的槽，也可以是调用者提供的结果位置。
 struct AggregateValue {
     ir::Operand address; // 聚合值存储地址，IR 类型必须为 ptr。
 };
-// 表达式正常完成但没有数据值，例如 () 或已经产生副作用的 unit 调用。
+// UnitResult 表示正常完成但没有数据值，例如 ()；外层还可以继续。
 struct UnitResult {};
 // 当前路径不再正常继续，例如 return、break、continue 或无出口循环；
 // 外层不能沿该路径再生成指令。
@@ -46,7 +47,8 @@ struct PathEnded {};
 using EmitResult =
     std::variant<ir::Operand, AggregateValue, UnitResult, PathEnded>;
 
-// 保存一次 place 求值得到的地址和该位置中保存的源类型。
+// slot（槽）是一块用来存值的存储；Place 则记录某个位置的地址和源类型，
+// 它可以指向变量、字段或数组元素，不一定是单独分配的槽。
 // 引用变量自身的 slot 保存指针；读取 slot 与读取目标内容是两次不同的 load。
 struct Place {
     ir::Operand address; // 位置地址，IR 类型必须为 ptr。
@@ -108,10 +110,10 @@ private:
     EmitResult emit_statement(const Statement &statement);
     // 按顺序生成块内语句，路径结束后不再生成后续语句。
     EmitResult emit_statements(const BlockExpression &block);
-    // 统一分派；块和 if 根据使用方式决定是否生成数据结果。
-    EmitResult emit_expression(const Expression &expression, ResultUse use);
-    // 计算需要数据值的表达式，包括整数、bool 和引用。
-    EmitResult emit_value(const Expression &expression);
+    // 统一分派；destination 只能是尚未交给源程序的聚合结果地址。
+    // 例如 let b = if ... 可用预先准备的结果位置，不能使用已有赋值左侧的位置。
+    EmitResult emit_expression(const Expression &expression, ResultUse use = ResultUse::Value,
+                               std::optional<ir::Operand> destination = std::nullopt);
     // 按语义类型求值，保留副作用与控制流，但丢弃正常结果。
     EmitResult emit_discarded_expression(const Expression &expression);
 
@@ -119,11 +121,14 @@ private:
     // 查找字段在声明列表中的序号；sema 已保证字段存在。
     std::size_t field_declaration_index(const StructSymbol &structure,
                                         const std::string &name) const;
-    // 按源码顺序构造结构体或数组，返回独立临时存储中的聚合值。
-    EmitResult emit_struct(const StructExpression &expression);
-    EmitResult emit_array(const ArrayExpression &expression);
-    // 求值一个固定使用位置并按 sema 的记录调整到目标类型。
-    EmitResult emit_prepared_value(const Expression &expression, const UseSite &site);
+    // 按源码顺序构造结构体或数组；使用提供的结果位置，或分配新位置。
+    EmitResult emit_struct(const StructExpression &expression,
+                           std::optional<ir::Operand> destination);
+    EmitResult emit_array(const ArrayExpression &expression,
+                          std::optional<ir::Operand> destination);
+    // 按 sema 的记录准备值；提供私有目标时直接写入该位置。
+    EmitResult emit_prepared_value(const Expression &expression, const UseSite &site,
+                                   const std::optional<Place> &destination = std::nullopt);
     // 把已准备好的标量或聚合值写入目标存储。
     void store_prepared_value(const ir::Operand &destination,
                               const EmitResult &prepared,
@@ -138,7 +143,7 @@ private:
     enum class StorageOrigin { SourcePlace, PrivateSlot };
     EmitResult read_stored_value(
         const ir::Operand &address, const SemanticType &type,
-        StorageOrigin origin);
+        StorageOrigin origin, std::optional<ir::Operand> destination = std::nullopt);
     // 取得数组元素地址，或按声明序号取得结构体字段地址。
     ir::Operand member_address(const ir::Operand &address,
                                const SemanticType &type, ir::Operand index);
@@ -147,25 +152,32 @@ private:
                     const EmitResult &value);
 
     // lowering/control_flow.cpp：if 的分块、跳转和正常边汇合。
-    // 仅在调用方需要数据结果时创建 slot，供正常分支写入并在汇合块读回。
-    EmitResult emit_if(const IfExpression &expression, ResultUse use);
+    // 根据使用方式创建或复用 if/loop 的私有结果位置。
+    std::optional<Place> make_control_result(const ExpressionResult &record, ResultUse use,
+                                             std::optional<ir::Operand> destination,
+                                             const char *kind);
+    // 需要数据结果时创建或复用结果位置，供正常分支写入并在汇合块读回。
+    EmitResult emit_if(const IfExpression &expression, ResultUse use,
+                       std::optional<ir::Operand> destination);
     // 生成 && / ||：先求左操作数，只有需要时再求右操作数。
     EmitResult emit_logical(const BinaryExpression &expression, ResultUse use);
     // 生成 while：cond 每轮重新求值，body 正常结束回到 cond，false 边进入 exit。
     EmitResult emit_while(const WhileExpression &expression);
-    // 生成 loop：body 正常结束跳回自身；有结果时 break 写入口 slot，exit 读回。
-    EmitResult emit_loop(const LoopExpression &expression, ResultUse use);
+    // 生成 loop：body 正常结束跳回自身；有结果时 break 写结果位置，exit 读回。
+    EmitResult emit_loop(const LoopExpression &expression, ResultUse use,
+                         std::optional<ir::Operand> destination);
     // 生成 break/continue，使用栈顶循环帧中的目标块。
     EmitResult emit_break(const BreakExpression &expression);
     EmitResult emit_continue();
 
     // lowering/value.cpp：基础值、存储表示和固定临时 slot。
-    // 按存储类型和布局服务分配入口 slot，标量与聚合共用。
-    ir::Operand allocate_storage_slot(const ir::StorageType &storage_type);
+    // 复用私有目标，否则按存储类型和布局分配入口 slot。
+    ir::Operand allocate_storage_slot(const ir::StorageType &storage_type,
+                                     std::optional<ir::Operand> destination = std::nullopt);
     // 按标量的 RV32 存储类型和对齐要求分配入口 slot。
     ir::Operand allocate_slot(ir::Type value_type);
-    // 计算字面量或常量路径，不读取局部变量。
-    ir::Operand emit_constant(const Expression &expression);
+    // 计算常量路径，不读取局部变量。
+    ir::Operand emit_constant(const PathExpression &path);
     // 从存储单元读回普通值；bool 读取 i8 后再截断成 i1，引用读取 ptr，整数读取 i32。
     ir::Operand load_value(const ir::Operand &address,
                            const SemanticType &type);
@@ -210,25 +222,21 @@ private:
     EmitResult emit_let(const LetStatement &statement);
     // 显式 return 与函数尾返回共用发射逻辑；site 标识各自的语义转换记录。
     EmitResult emit_return_value(const Expression *value, const UseSite &site);
-    EmitResult emit_return(const ReturnExpression &expression);
     // 生成普通或复合赋值：RHS 优先，目标地址只求一次，最后写入。
     EmitResult emit_assignment(const AssignmentExpression &expression);
 
     // lowering/call.cpp：普通调用、点方法调用与 builtin 调用。
-    // 根据语义目标准备实参并生成调用。
-    EmitResult emit_call(const CallExpression &call);
-    // 点方法：先按已选路径求值接收者一次，再按顺序求普通实参并调用。
-    EmitResult emit_method_call(const MethodCallExpression &call);
     // 按 ReceiverAdjustment 把接收者准备成声明的接收者值或地址。
     EmitResult emit_receiver(const Expression &receiver, const ResolvedMethod &method);
     // 接收者（若有）已准备好；按源码下标求其余实参，再按语义目标分派。
     EmitResult evaluate_arguments_and_call(
         const Expression &call, const CallTarget &target,
         const std::vector<std::shared_ptr<Expression>> &arguments,
-        std::vector<EmitResult> prepared);
+        std::vector<EmitResult> prepared, std::optional<ir::Operand> destination);
     // 把已经按调用顺序求好的实参传给目标函数，并按 ABI 处理聚合结果。
     EmitResult emit_target_call(ir::IRFunctionId target,
-                                const std::vector<EmitResult> &arguments);
+                                const std::vector<EmitResult> &arguments,
+                                std::optional<ir::Operand> destination);
 
     // lowering/containers.cpp：Box/Vec 的分配、寻址和操作。
     // Box::<T>::new：申请 T 的存储并把已求好的值复制/移动到新分配。
@@ -264,8 +272,6 @@ private:
                            const SemanticType &type);
 
     // lowering/equality.cpp：按内容比较两个同源类型操作数。
-    // 先借用两侧，再生成一次 ==；!= 只对这次相等结果取反。
-    EmitResult emit_equality(const BinaryExpression &expression);
     // 比较 left/right 地址中的 T，返回 i1；复合类型内部按字段/元素分派。
     ir::Operand compare_stored_values(const ir::Operand &left,
                                    const ir::Operand &right,

@@ -996,12 +996,15 @@ void run_tests() {
     const auto bool_block = bool_errors.add_block();
     scalar_builder.set_insert_point(bool_block);
     const auto scalar_values = bool_errors.value_types.size();
-    // builder 拒绝未知谓词时，也不能新增结果值或部分指令。
+    // builder 拒绝未知操作和谓词时，也不能新增结果值或部分指令。
     for (const auto type : {Type::I1, Type::I32}) {
+        const auto left = Operand::constant(type, 0);
+        const auto right = Operand::constant(type, 1);
         rejects([&] {
-            scalar_builder.compare(static_cast<Comparison>(999),
-                                   Operand::constant(type, 0),
-                                   Operand::constant(type, 1));
+            scalar_builder.compare(static_cast<Comparison>(999), left, right);
+        });
+        rejects([&] {
+            scalar_builder.binary(static_cast<BinaryOp>(999), left, right);
         });
     }
     rejects([&] { scalar_builder.zext(Type::I8, Operand::constant(Type::I32, 1)); });

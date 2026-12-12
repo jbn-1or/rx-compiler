@@ -14,11 +14,10 @@ namespace rx {
 class IRArtifact {
 public:
     // 创建模块，由 Module 构造函数分配模块编号。
-    IRArtifact();
-    ~IRArtifact();
+    IRArtifact() = default;
     IRArtifact(const IRArtifact &) = delete;
     IRArtifact &operator=(const IRArtifact &) = delete;
-    IRArtifact(IRArtifact &&) noexcept;
+    IRArtifact(IRArtifact &&) noexcept = default;
     IRArtifact &operator=(IRArtifact &&) = delete;
 
     // 返回保存的模块；生成器通过非 const 版本添加函数和指令。
@@ -32,7 +31,7 @@ public:
                           std::ostream &diagnostics) const;
 
 private:
-    std::unique_ptr<ir::Module> module_; // 保存并拥有模块；移动 IRArtifact 不会改变模块地址或 ID。
+    std::unique_ptr<ir::Module> module_ = std::make_unique<ir::Module>(); // 保存并拥有模块；移动 IRArtifact 不会改变模块地址或 ID。
 };
 
 } // namespace rx

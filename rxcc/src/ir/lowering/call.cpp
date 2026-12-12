@@ -11,21 +11,22 @@
 namespace rx {
 
 // 把已按调用顺序求好的实参传给目标函数。
-// 聚合返回先分配调用者 slot 并作为隐藏首参数；标量/引用结果直接使用返回值。
+// 聚合返回使用私有目标或新 slot 作为隐藏首参数；标量/引用直接返回。
 EmitResult
 GenerationContext::emit_target_call(ir::IRFunctionId target,
-                                    const std::vector<EmitResult> &prepared) {
+                                    const std::vector<EmitResult> &prepared,
+                                    std::optional<ir::Operand> destination) {
     const auto &abi = module.function(target).abi;
     // 结果 slot 只是内部传递地址，不改变按值语义。
     std::optional<ir::Operand> result_slot;
     std::vector<ir::Operand> arguments;
     arguments.reserve(abi.parameters.size());
     if (abi.result_storage) {
-        result_slot = allocate_storage_slot(*abi.result_storage);
+        result_slot = allocate_storage_slot(*abi.result_storage, destination);
         arguments.push_back(*result_slot);
     }
-    // 聚合实参传独立存储地址；标量和引用直接传计算值。
-    for (auto &argument : prepared) {
+    // 按值聚合传独立副本的地址；引用传原目标的地址，修改仍会影响原目标。
+    for (const auto &argument : prepared) {
         if (const auto *aggregate = std::get_if<AggregateValue>(&argument))
             arguments.push_back(aggregate->address);
         else
@@ -37,23 +38,15 @@ GenerationContext::emit_target_call(ir::IRFunctionId target,
         return AggregateValue{*result_slot};
     // 标量调用产生 SSA 值；unit 调用只有副作用。
     if (value)
-        return EmitResult{*value};
+        return *value;
     return UnitResult{};
-}
-
-// 按语义记录生成用户函数或 I/O 调用，并返回值、unit 或已结束的路径。
-EmitResult
-GenerationContext::emit_call(const CallExpression &call) {
-    // 普通调用和限定调用都只读取语义阶段保存的目标，不按源码拼写重新解析。
-    return evaluate_arguments_and_call(call, semantics.ordinary_calls.at(&call),
-                                       call.arguments, {});
 }
 
 // 点调用在 prepared 中带入接收者，但转换记录仍以普通实参的源码下标为准。
 EmitResult GenerationContext::evaluate_arguments_and_call(
     const Expression &call, const CallTarget &target,
     const std::vector<std::shared_ptr<Expression>> &arguments,
-    std::vector<EmitResult> prepared) {
+    std::vector<EmitResult> prepared, std::optional<ir::Operand> destination) {
     // 每个实参从左到右立即求值并固定快照；求值顺序与普通调用一致。
     prepared.reserve(prepared.size() + arguments.size());
     for (std::size_t index = 0; index < arguments.size(); ++index) {
@@ -65,7 +58,7 @@ EmitResult GenerationContext::evaluate_arguments_and_call(
     }
 
     if (const auto *function_id = std::get_if<FunctionId>(&target))
-        return emit_target_call(functions[function_id->index], prepared);
+        return emit_target_call(functions[function_id->index], prepared, destination);
     if (const auto *builtin = std::get_if<BuiltinIO>(&target)) {
         // builtin 使用语义阶段保存的签名，再映射到受控运行时符号。
         const char *name = nullptr;
@@ -78,16 +71,20 @@ EmitResult GenerationContext::evaluate_arguments_and_call(
         const auto ir_target = module.get_or_declare_external_function(name,
             {signature.return_type.is_unit() ? ir::Type::Void : ir::Type::I32,
              std::vector<ir::Type>(signature.parameters.size(), ir::Type::I32)});
-        return emit_target_call(ir_target, prepared);
+        return emit_target_call(ir_target, prepared, destination);
     }
     const auto &builtin = std::get<BuiltinCall>(target);
+    // 这些内置操作尚不直接接收目标地址，先按原方式求值，再写入私有目标。
+    EmitResult result;
     switch (builtin.kind) {
     case BuiltinCallKind::Clone:
-        return emit_clone(builtin.owner, std::get<ir::Operand>(prepared[0]));
+        result = emit_clone(builtin.owner, std::get<ir::Operand>(prepared[0]));
+        break;
     case BuiltinCallKind::BoxNew:
         return emit_box_new(builtin.owner, prepared[0]);
     case BuiltinCallKind::VecNew:
-        return emit_vec_new();
+        result = emit_vec_new();
+        break;
     case BuiltinCallKind::ArrayLen:
         return ir::Operand::constant(ir::Type::I32, builtin.owner.length);
     case BuiltinCallKind::VecLen:
@@ -97,10 +94,17 @@ EmitResult GenerationContext::evaluate_arguments_and_call(
         return emit_vec_push(builtin.owner, std::get<ir::Operand>(prepared[0]),
                              prepared[1]);
     case BuiltinCallKind::VecRemove:
-        return emit_vec_remove(builtin.owner, std::get<ir::Operand>(prepared[0]),
-                               std::get<ir::Operand>(prepared[1]));
+        result = emit_vec_remove(builtin.owner, std::get<ir::Operand>(prepared[0]),
+                                 std::get<ir::Operand>(prepared[1]));
+        break;
+    default:
+        throw UnsupportedLowering("此内置方法或容器构造器");
     }
-    throw UnsupportedLowering("此内置方法或容器构造器");
+    if (destination) {
+        store_prepared_value(*destination, result, semantics.expressions.at(&call).type);
+        return AggregateValue{*destination};
+    }
+    return result;
 }
 
 // 按已选 ReceiverAdjustment 准备接收者：
@@ -114,9 +118,9 @@ GenerationContext::emit_receiver(const Expression &receiver,
     const auto borrow = method.receiver.borrow;
 
     // 零次解引用且不自动借用：接收者本身就是要传的值，
-    // emit_value 会按 place 快照或引用读取的规则固定它。
+    // 求值时按 place 快照或引用读取的规则固定它。
     if (method.receiver.dereferences == 0 && borrow == Borrow::None)
-        return emit_value(receiver);
+        return emit_expression(receiver);
 
     // 自动借用需要地址；已有 place 保持原地址，值表达式只物化一次。
     if (method.receiver.dereferences == 0) {
@@ -127,7 +131,7 @@ GenerationContext::emit_receiver(const Expression &receiver,
     }
 
     // 引用/Box 的值就是第一层目标指针，位置和值表达式都只求值一次。
-    auto value = emit_value(receiver);
+    auto value = emit_expression(receiver);
     if (path_ended(value))
         return value;
     Place current{std::get<ir::Operand>(value), record.type.inner.get()};
@@ -141,18 +145,7 @@ GenerationContext::emit_receiver(const Expression &receiver,
         return read_stored_value(current.address, *current.type,
                                  StorageOrigin::SourcePlace);
     // 共享/可变借用传目标位置的地址，不在实参求值前读取方法体需要的内容。
-    return EmitResult{current.address};
-}
-
-// 点方法调用：目标已由 sema 选定，生成阶段不再筛选候选。
-EmitResult
-GenerationContext::emit_method_call(const MethodCallExpression &call) {
-    const auto &resolved = semantics.method_calls.at(&call);
-    // 接收者先求值一次并固定，再从左到右求普通实参，最后发出调用。
-    auto receiver = emit_receiver(*call.receiver, resolved);
-    if (path_ended(receiver))
-        return receiver;
-    return evaluate_arguments_and_call(call, resolved.target, call.arguments, {receiver});
+    return current.address;
 }
 
 } // namespace rx

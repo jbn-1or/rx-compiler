@@ -2,6 +2,8 @@
 // 一个模块保存多个函数，每个函数保存自己的基本块，以及参数和指令结果的类型。
 // 当前支持整数、布尔和指针，以及聚合存储与投影、调用、标量运算、
 // 整数扩展/截断、返回和分支指令，不推导源程序类型。
+// 初次阅读可先看 Module、Function 和 BasicBlock，再看 Operand 和各类指令；
+// builder 负责构建，check 检查完整模块，printer 负责输出文本。
 #pragma once
 
 #include "ir/layout.hpp"

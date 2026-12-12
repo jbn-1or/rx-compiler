@@ -16,20 +16,12 @@ bool needs_clone_helper(const SemanticType &type) {
 
 } // namespace
 
-// 克隆值本身：destination 和 source 都是按 T 布局的存储地址。
+// 生成复合类型的克隆辅助函数体：两个地址都按 T 的布局保存值。
 // 数组和结构体逐项克隆；Box 分配新目标后克隆内容；Vec 只复制活动元素。
 void GenerationContext::emit_clone_into(const ir::Operand &destination,
                                         const ir::Operand &source,
                                         const SemanticType &type) {
     switch (type.kind) {
-        case SemanticType::Kind::Unit:
-            return;
-        case SemanticType::Kind::Int:
-        case SemanticType::Kind::Bool:
-        case SemanticType::Kind::Reference:
-            // 标量和 bool 复制值；引用只复制地址，目标继续共享。
-            store_value(load_value(source, type), destination);
-            return;
         case SemanticType::Kind::Box: {
             const auto &inner_type = *type.inner;
             const auto inner_layout =
@@ -47,16 +39,14 @@ void GenerationContext::emit_clone_into(const ir::Operand &destination,
         case SemanticType::Kind::Vec: {
             const auto &element_type = *type.inner;
             const auto zero = ir::Operand::constant(ir::Type::I32, 0);
-            const auto source_data = vec_field_address(source, VecField::Data);
-            const auto source_length = vec_field_address(source, VecField::Length);
             const auto destination_data = vec_field_address(destination, VecField::Data);
-            const auto destination_length = vec_field_address(destination, VecField::Length);
-            const auto destination_capacity = vec_field_address(destination, VecField::Capacity);
-            const auto data = builder.load(ir::Type::Ptr, source_data);
-            const auto length = builder.load(ir::Type::I32, source_length);
+            const auto data = builder.load(ir::Type::Ptr,
+                                           vec_field_address(source, VecField::Data));
+            const auto length = builder.load(ir::Type::I32,
+                                             vec_field_address(source, VecField::Length));
             // 克隆只保留活动元素，新头的长度和容量都等于原长度。
-            store_value(length, destination_length);
-            store_value(length, destination_capacity);
+            store_value(length, vec_field_address(destination, VecField::Length));
+            store_value(length, vec_field_address(destination, VecField::Capacity));
 
             auto &function = builder.current_function();
             const auto empty_block = function.add_block();
@@ -115,11 +105,9 @@ void GenerationContext::emit_clone_into(const ir::Operand &destination,
             end_runtime_loop(loop);
             return;
         }
-        case SemanticType::Kind::Never:
-        case SemanticType::Kind::Error:
-            throw std::logic_error("发散或错误类型没有可克隆的值");
+        default:
+            throw std::logic_error("该类型不需要复合克隆辅助函数");
     }
-    throw std::logic_error("未知源类型不能深克隆");
 }
 
 // 复合成员走自己的辅助函数，避免把整个类型树内联到每个调用点；
@@ -127,11 +115,11 @@ void GenerationContext::emit_clone_into(const ir::Operand &destination,
 void GenerationContext::emit_clone_member(const ir::Operand &destination,
                                           const ir::Operand &source,
                                           const SemanticType &type) {
-    if (needs_clone_helper(type)) {
+    if (needs_clone_helper(type))
         builder.call(request_helper(HelperKind::Clone, type), {destination, source});
-        return;
-    }
-    emit_clone_into(destination, source, type);
+    else if (!type.is_unit())
+        // 标量和 bool 复制值；引用只复制地址，目标继续共享。
+        store_value(load_value(source, type), destination);
 }
 
 // 从保存 T 的 source 地址产生克隆结果：标量/引用直接读取，
@@ -139,14 +127,12 @@ void GenerationContext::emit_clone_member(const ir::Operand &destination,
 EmitResult
 GenerationContext::emit_clone(const SemanticType &type, ir::Operand source) {
     if (!needs_clone_helper(type))
-        return load_value(source, type);
+        return read_stored_value(source, type, StorageOrigin::PrivateSlot);
     const auto destination =
         allocate_storage_slot(ir::storage_type_of(type));
     builder.call(request_helper(HelperKind::Clone, type), {destination, source});
     // 聚合结果留在独立存储中；Box 这类指针值从存储读回 ptr。
-    if (is_aggregate_value(type))
-        return AggregateValue{destination};
-    return load_value(destination, type);
+    return read_stored_value(destination, type, StorageOrigin::PrivateSlot);
 }
 
 } // namespace rx

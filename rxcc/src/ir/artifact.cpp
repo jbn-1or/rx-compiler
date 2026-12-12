@@ -8,13 +8,6 @@
 
 namespace rx {
 
-// 创建模块，供生成器通过 module() 添加函数和指令。
-IRArtifact::IRArtifact() : module_(std::make_unique<ir::Module>()) {}
-// 释放保存的模块，以及模块中的函数、基本块和指令。
-IRArtifact::~IRArtifact() = default;
-// 将模块指针移交给新对象，不改变模块地址，也不重新分配任何 ID。
-IRArtifact::IRArtifact(IRArtifact &&) noexcept = default;
-
 // 校验失败不交付文本；正常情况下只生成一份完整字符串。
 std::optional<std::string> IRArtifact::verified_text(std::ostream &diagnostics) const {
     if (!ir::check_module(*module_, diagnostics))

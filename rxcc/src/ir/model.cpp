@@ -68,24 +68,19 @@ const char *binary_op_name(BinaryOp operation) {
 
 // 判断二元指令是否允许该操作数类型：算术/移位只用于 i32，位运算用于 i1 和 i32。
 bool valid_binary_type(BinaryOp operation, Type type) {
+    // 所有已知二元操作都支持 i32，复用名称函数识别未知枚举。
+    if (type == Type::I32)
+        return *binary_op_name(operation) != '\0';
+    if (type != Type::I1)
+        return false;
     switch (operation) {
-        case BinaryOp::Add:
-        case BinaryOp::Subtract:
-        case BinaryOp::Multiply:
-        case BinaryOp::SignedDivide:
-        case BinaryOp::SignedRemainder:
-        case BinaryOp::UnsignedDivide:
-        case BinaryOp::UnsignedRemainder:
-        case BinaryOp::ShiftLeft:
-        case BinaryOp::ArithmeticShiftRight:
-        case BinaryOp::LogicalShiftRight:
-            return type == Type::I32;
         case BinaryOp::And:
         case BinaryOp::Or:
         case BinaryOp::Xor:
-            return type == Type::I1 || type == Type::I32;
+            return true;
+        default:
+            return false;
     }
-    return false;
 }
 
 // 返回比较谓词在 LLVM icmp 文本中的拼写，例如 slt 或 uge。
@@ -108,14 +103,12 @@ const char *comparison_name(Comparison comparison) {
 // 判断比较谓词能否用于该操作数类型：bool 只有相等和无符号比较，
 // 避免把 i1 的 true 当成有符号的 -1。
 bool valid_comparison(Comparison comparison, Type operand_type) {
-    if (operand_type != Type::I1 && operand_type != Type::I32)
+    // 所有已知比较谓词都支持 i32，复用名称函数识别未知枚举。
+    if (operand_type == Type::I32)
+        return *comparison_name(comparison) != '\0';
+    if (operand_type != Type::I1)
         return false;
     switch (comparison) {
-        case Comparison::SignedLessThan:
-        case Comparison::SignedLessThanOrEqual:
-        case Comparison::SignedGreaterThan:
-        case Comparison::SignedGreaterThanOrEqual:
-            return operand_type == Type::I32;
         case Comparison::Equal:
         case Comparison::NotEqual:
         case Comparison::UnsignedLessThan:
@@ -123,9 +116,9 @@ bool valid_comparison(Comparison comparison, Type operand_type) {
         case Comparison::UnsignedGreaterThan:
         case Comparison::UnsignedGreaterThanOrEqual:
             return true;
+        default:
+            return false;
     }
-    // 未知谓词不能进入输出器，否则会生成缺少谓词的 icmp。
-    return false;
 }
 
 // i1 只用于计算，存储 bool 时使用 i8。

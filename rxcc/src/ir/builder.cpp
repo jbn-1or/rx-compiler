@@ -160,7 +160,7 @@ Operand IRBuilder::trunc(Type target_type, Operand value) {
 }
 
 // 检查跳转目标是否属于当前函数、存在且不是入口块。
-// 入口块只能由函数调用进入；跳转进入入口会制造无法用普通 CFG 表达的前驱。
+// LLVM 规定入口块没有前驱，因此函数内的跳转不能以入口块为目标。
 void IRBuilder::require_target(const Function &function,
                                BlockId target) const {
     require(valid_jump_target(function, target),

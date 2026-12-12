@@ -29,38 +29,58 @@ GenerationContext::emit_binary(const BinaryExpression &expression,
     if (expression.operation == BinaryOperator::LogicalAnd ||
         expression.operation == BinaryOperator::LogicalOr)
         return emit_logical(expression, use);
-    if (expression.operation == BinaryOperator::Equal ||
-        expression.operation == BinaryOperator::NotEqual) {
-        // 比较本身没有副作用；丢弃结果时仍需依次执行两侧表达式。
-        if (use == ResultUse::Discard) {
-            auto left = emit_discarded_expression(*expression.left);
-            if (path_ended(left))
-                return left;
-            return emit_discarded_expression(*expression.right);
-        }
-        return emit_equality(expression);
+    const bool equality = expression.operation == BinaryOperator::Equal ||
+                          expression.operation == BinaryOperator::NotEqual;
+    // 比较本身没有副作用；丢弃结果时仍需依次执行两侧表达式。
+    if (equality && use == ResultUse::Discard) {
+        auto left = emit_discarded_expression(*expression.left);
+        if (path_ended(left))
+            return left;
+        return emit_discarded_expression(*expression.right);
     }
     const auto &left_type =
         semantics.expressions.at(expression.left.get()).type;
-    const auto &right_type =
-        semantics.expressions.at(expression.right.get()).type;
-    // 非短路运算先完成两侧求值，引用操作数在这里只得到指针。
-    auto left = emit_value(*expression.left);
-    if (path_ended(left))
-        return left;
-    auto right = emit_value(*expression.right);
-    if (path_ended(right))
-        return right;
+    ir::Operand equal;
+    if (equality && !is_scalar(left_type)) {
+        // 引用和聚合要借用原位置，不能先把它们复制成普通值。
+        auto left = emit_borrowed_place(*expression.left);
+        if (path_ended(left))
+            return PathEnded{};
+        auto right = emit_borrowed_place(*expression.right);
+        if (path_ended(right))
+            return PathEnded{};
+        equal = emit_equality_member(std::get<Place>(left).address,
+                                     std::get<Place>(right).address, left_type);
+    } else {
+        // 直接标量按值比较，不需要为借用在临时存储中再复制一份。
+        const auto &right_type =
+            semantics.expressions.at(expression.right.get()).type;
+        // 非短路运算先完成两侧求值，引用操作数在这里只得到指针。
+        auto left = emit_expression(*expression.left);
+        if (path_ended(left))
+            return left;
+        auto right = emit_expression(*expression.right);
+        if (path_ended(right))
+            return right;
 
-    const auto left_scalar =
-        read_scalar_operand(std::get<ir::Operand>(left), left_type);
-    const auto right_scalar =
-        read_scalar_operand(std::get<ir::Operand>(right), right_type);
-    const SemanticType *operand_type = &left_type;
-    while (is_reference(*operand_type))
-        operand_type = operand_type->inner.get();
-    return emit_binary_operation(expression.operation, *operand_type,
-                                 left_scalar, right_scalar);
+        const auto left_scalar =
+            read_scalar_operand(std::get<ir::Operand>(left), left_type);
+        const auto right_scalar =
+            read_scalar_operand(std::get<ir::Operand>(right), right_type);
+        if (!equality) {
+            const SemanticType *operand_type = &left_type;
+            while (is_reference(*operand_type))
+                operand_type = operand_type->inner.get();
+            return emit_binary_operation(expression.operation, *operand_type,
+                                         left_scalar, right_scalar);
+        }
+        equal = builder.compare(ir::Comparison::Equal, left_scalar, right_scalar);
+    }
+    // != 只对已经得到的相等结果取反一次，不重新求值两个操作数。
+    if (expression.operation == BinaryOperator::NotEqual)
+        return builder.binary(ir::BinaryOp::Xor, equal,
+                              ir::Operand::constant(ir::Type::I1, 1));
+    return equal;
 }
 
 // 只接收已求好的标量操作数，按源类型选择具体指令。
@@ -146,16 +166,15 @@ GenerationContext::emit_unary(const UnaryExpression &expression) {
     // 一元运算只有一个操作数：先求值它，再读取共享引用的目标。
     const auto &operand_type =
         semantics.expressions.at(expression.operand.get()).type;
-    auto operand = emit_value(*expression.operand);
+    auto operand = emit_expression(*expression.operand);
     if (path_ended(operand))
         return operand;
     const auto value = read_scalar_operand(
         std::get<ir::Operand>(operand), operand_type);
     // 语义阶段已保证取负结果为整数；按 32 位回绕用 0 减操作数，不附加不溢出承诺。
     if (expression.operation == UnaryOperator::Negative)
-        return EmitResult{
-            builder.binary(ir::BinaryOp::Subtract,
-                           ir::Operand::constant(ir::Type::I32, 0), value)};
+        return builder.binary(ir::BinaryOp::Subtract,
+                              ir::Operand::constant(ir::Type::I32, 0), value);
     // 剩下的是取反：bool 与 true 异或，整数与全 1 位模式异或。
     const auto mask = semantics.expressions.at(&expression).type.kind == SemanticType::Kind::Bool
                           ? ir::Operand::constant(ir::Type::I1, 1)
@@ -166,7 +185,7 @@ GenerationContext::emit_unary(const UnaryExpression &expression) {
 // 生成 as 转换：整数之间只换源类型，bool 到整数先零扩展成 i32。
 EmitResult
 GenerationContext::emit_cast(const CastExpression &expression) {
-    auto operand = emit_value(*expression.operand);
+    auto operand = emit_expression(*expression.operand);
     if (path_ended(operand))
         return operand;
     const auto value = std::get<ir::Operand>(operand);
@@ -176,8 +195,8 @@ GenerationContext::emit_cast(const CastExpression &expression) {
     const auto &source_type =
         semantics.expressions.at(expression.operand.get()).type;
     if (source_type.kind == SemanticType::Kind::Bool)
-        return EmitResult{builder.zext(ir::Type::I32, value)};
-    return EmitResult{value};
+        return builder.zext(ir::Type::I32, value);
+    return value;
 }
 
 } // namespace rx

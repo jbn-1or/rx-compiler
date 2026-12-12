@@ -1148,6 +1148,32 @@ def main():
         reference_lub = p06 / "reference_lub.rx"
         source_main_recursion = p06 / "source_main_recursion.rx"
         for name, source_text, expected, stdin_data in (
+            # 两次调用使用同一个栈帧大小，分别验证两条分支和原数组的独立性。
+            ("aggregate-if-stack", """
+                fn choose() {
+                    let a = [7i32; 70000];
+                    let mut b = if get_i32() == 0 { a } else { [8i32; 70000] };
+                    b[0] += 1;
+                    println_i32(a[0]);
+                    println_i32(b[0]);
+                }
+                fn main() { choose(); choose(); }
+             """, b"7\n8\n7\n9\n", b"0\n1\n"),
+            ("aggregate-break-stack", """
+                fn main() {
+                    let a = [7i32; 90000];
+                    let b = loop { break a; };
+                    println_i32(b[0]);
+                }
+             """, b"7\n", b""),
+            ("aggregate-if-call-stack", """
+                fn make(n: i32) -> [i32; 90000] { [n; 90000] }
+                fn choose() {
+                    let a = if get_i32() == 0 { make(7) } else { make(8) };
+                    println_i32(a[0]);
+                }
+                fn main() { choose(); choose(); }
+             """, b"7\n8\n", b"0\n1\n"),
             ("p61-unit-if", unit_if.read_text(encoding="utf-8"),
              unit_if.with_suffix(".out").read_bytes(), b""),
             # 三次走不同路径；标记记录条件求值次数、未选中的条件和两层合流顺序。
@@ -1363,7 +1389,7 @@ def main():
                     6
                 }
                 fn from_while(flag: bool) -> i32 {
-                    while flag { return 7; late() }
+                    while flag { return 7; late(); }
                     9
                 }
                 fn from_loop() -> i32 {
@@ -1372,11 +1398,11 @@ def main():
                         if count == 1 { break 11; }
                         count += 1;
                         continue;
-                        late()
+                        late();
                     }
                 }
                 fn in_tail(flag: bool) -> i32 {
-                    while flag { before_exit() + { return 15; late() } }
+                    while flag { before_exit() + { return 15; late() }; }
                     17
                 }
                 fn main() {

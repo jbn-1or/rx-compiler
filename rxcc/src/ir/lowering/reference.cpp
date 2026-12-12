@@ -14,8 +14,8 @@ GenerationContext::emit_place(const Expression &expression) {
         // sema 只会把局部变量路径标记为 place，直接取 LocalId。
         const auto local_id = std::get<LocalId>(target);
         // 路径变量的地址就是它的 slot；引用变量的 slot 中保存的是目标指针。
-        return PlaceResult{Place{
-            local_addresses_.at(local_id), &semantics.locals[local_id.index].type}};
+        return Place{local_addresses_.at(local_id),
+                     &semantics.locals[local_id.index].type};
     }
     if (const auto *field = dynamic_cast<const FieldExpression *>(&expression))
         return emit_field_place(*field);
@@ -25,12 +25,12 @@ GenerationContext::emit_place(const Expression &expression) {
             dynamic_cast<const UnaryExpression *>(&expression)) {
         // sema 只会把显式解引用标记为 place，不再重复检查操作符。
         // 求值被解引用的引用本身；每个显式 * 只解一层。
-        auto reference = emit_value(*unary->operand);
+        auto reference = emit_expression(*unary->operand);
         if (path_ended(reference))
             return PathEnded{};
-        const auto &type = semantics.expressions.at(unary->operand.get()).type;
         // 引用和 Box 的计算值都是指向目标的指针，一次 * 只投影一层。
-        return Place{std::get<ir::Operand>(reference), type.inner.get()};
+        return Place{std::get<ir::Operand>(reference),
+                     &semantics.expressions.at(&expression).type};
     }
     throw UnsupportedLowering("此 place 表达式");
 }
@@ -45,7 +45,7 @@ GenerationContext::emit_base_place(const Expression &expression) {
     if (!indirect)
         return emit_borrowed_place(expression);
 
-    auto value = emit_value(expression);
+    auto value = emit_expression(expression);
     if (path_ended(value))
         return PathEnded{};
     Place target{std::get<ir::Operand>(value), base.type.inner.get()};
@@ -65,11 +65,10 @@ GenerationContext::emit_field_place(const FieldExpression &expression) {
         return base;
     const auto &base_place = std::get<Place>(base);
     const StructSymbol &structure = *base_place.type->struct_symbol;
-    const auto &field_type = structure.field_types.at(expression.field);
     const auto field_index = field_declaration_index(structure, expression.field);
     const auto address = member_address(base_place.address, *base_place.type,
         ir::Operand::constant(ir::Type::I32, static_cast<uint32_t>(field_index)));
-    return PlaceResult{Place{address, &field_type}};
+    return Place{address, &semantics.expressions.at(&expression).type};
 }
 
 // 先求基表达式再求一次下标；数组元素地址由显式数组存储类型的 GEP 得到。
@@ -80,21 +79,22 @@ GenerationContext::emit_index_place(const IndexExpression &expression) {
     if (path_ended(base))
         return base;
     const auto &base_place = std::get<Place>(base);
-    auto index = emit_value(*expression.index);
+    auto index = emit_expression(*expression.index);
     if (path_ended(index))
         return PathEnded{};
     const auto index_operand = std::get<ir::Operand>(index);
+    const auto *element_type = base_place.type->inner.get();
     if (base_place.type->kind == SemanticType::Kind::Vec) {
         // Vec 头保存缓冲区指针；元素地址必须由该指针加下标得到，
         // 不能把头本身的地址当作元素缓冲区。
         const auto data_address = vec_field_address(base_place.address, VecField::Data);
         const auto data = builder.load(ir::Type::Ptr, data_address);
-        const auto address = vec_element_address(data, *base_place.type->inner, index_operand);
-        return PlaceResult{Place{address, base_place.type->inner.get()}};
+        const auto address = vec_element_address(data, *element_type, index_operand);
+        return Place{address, element_type};
     }
     // sema 已确认索引基址是 Vec 或数组。
     const auto address = member_address(base_place.address, *base_place.type, index_operand);
-    return PlaceResult{Place{address, base_place.type->inner.get()}};
+    return Place{address, element_type};
 }
 
 // 借用原位置以保留别名；聚合值已有独立存储，只有标量值需要临时槽。
@@ -103,7 +103,7 @@ GenerationContext::emit_borrowed_place(const Expression &expression) {
     const auto &record = semantics.expressions.at(&expression);
     if (record.place.is_place)
         return emit_place(expression);
-    auto value = emit_value(expression);
+    auto value = emit_expression(expression);
     if (path_ended(value))
         return PathEnded{};
     if (const auto *aggregate = std::get_if<AggregateValue>(&value))

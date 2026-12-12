@@ -46,7 +46,7 @@ GenerationContext::emit_let(const LetStatement &statement) {
     auto prepared = statement.type_annotation
         ? emit_prepared_value(*statement.initializer,
                               {&statement, UseKind::Initializer, 0})
-        : emit_value(*statement.initializer);
+        : emit_expression(*statement.initializer);
     if (path_ended(prepared))
         return prepared;
     const auto binding = semantics.let_bindings.at(&statement);
@@ -62,13 +62,6 @@ GenerationContext::emit_let(const LetStatement &statement) {
     return UnitResult{};
 }
 
-// 函数尾部和显式 return 只在转换记录的位置上有别。
-EmitResult
-GenerationContext::emit_return(const ReturnExpression &expression) {
-    return emit_return_value(expression.value.get(),
-                             {&expression, UseKind::ReturnValue, 0});
-}
-
 // unit 只执行副作用；聚合写入调用者提供的地址，其他值直接返回。
 EmitResult
 GenerationContext::emit_return_value(const Expression *value, const UseSite &site) {
@@ -76,15 +69,20 @@ GenerationContext::emit_return_value(const Expression *value, const UseSite &sit
         builder.ret();
         return PathEnded{};
     }
-    auto result = current_return_type_->is_unit()
-        ? emit_discarded_expression(*value)
-        : emit_prepared_value(*value, site);
+    auto &function = builder.current_function();
+    EmitResult result;
+    if (function.abi.result_storage) {
+        // 隐藏返回地址由调用方提供，尚未作为结果暴露给源程序。
+        const Place destination{function.argument(0), current_return_type_};
+        result = emit_prepared_value(*value, site, destination);
+    } else if (current_return_type_->is_unit()) {
+        result = emit_discarded_expression(*value);
+    } else {
+        result = emit_prepared_value(*value, site);
+    }
     if (path_ended(result))
         return result;
 
-    auto &function = builder.current_function();
-    if (function.abi.result_storage)
-        store_prepared_value(function.argument(0), result, *current_return_type_);
     if (const auto *operand = std::get_if<ir::Operand>(&result))
         builder.ret(*operand);
     else
@@ -98,7 +96,7 @@ EmitResult
 GenerationContext::emit_assignment(const AssignmentExpression &expression) {
     // 普通赋值先完成目标类型转换；复合赋值只固定 RHS，不提前读取引用目标。
     const auto operation = compound_operator(expression.operation);
-    auto right = operation ? emit_value(*expression.right)
+    auto right = operation ? emit_expression(*expression.right)
                            : emit_prepared_value(*expression.right,
                                                  {&expression, UseKind::AssignmentValue, 0});
     if (path_ended(right))

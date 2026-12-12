@@ -1,7 +1,8 @@
 // 将已通过语义检查的程序编排为 IR 模块：检查支持范围、登记函数签名、
-// 逐函数调用 lowering，并生成机器入口 main。
+// 逐函数调用 lowering，并生成机器入口 main。lowering 把已查好的源代码含义写成 IR 指令。
+// ABI 约定参数和结果怎么传：例如按值传数组时，传的是独立数组存储的地址。
 // 函数体入口由 lowering.cpp 编排，表达式、引用、语句和调用按职责在 lowering/ 实现。
-// 这里只构建模块，输出 LLVM 文本由 artifact/printer 完成。
+// 这里只构建模块；IRArtifact::verified_text 先校验模块，再通过 printer 输出 LLVM 文本。
 #include "ir/generator.hpp"
 #include "ir/builder.hpp"
 #include "ir/lowering.hpp"

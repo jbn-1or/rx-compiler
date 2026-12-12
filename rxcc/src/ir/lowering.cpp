@@ -24,15 +24,10 @@ GenerationContext::GenerationContext(
     : semantics(semantics), functions(functions), module(module),
       layout_service(module), builder(builder) {}
 
-// 生成需要数据值的表达式；路径已结束时返回 PathEnded 而不是伪造值。
-EmitResult
-GenerationContext::emit_value(const Expression &expression) {
-    return emit_expression(expression, ResultUse::Value);
-}
-
 // 统一分派表达式；块和 if 根据调用方需求决定是否保留正常结果。
 EmitResult
-GenerationContext::emit_expression(const Expression &expression, ResultUse use) {
+GenerationContext::emit_expression(const Expression &expression, ResultUse use,
+                                   std::optional<ir::Operand> destination) {
     // 局部路径、显式解引用和投影都从原位置取值；借用和写入则直接用 emit_place。
     if (semantics.expressions.at(&expression).place.is_place) {
         auto place = emit_place(expression);
@@ -43,7 +38,7 @@ GenerationContext::emit_expression(const Expression &expression, ResultUse use) 
             return UnitResult{};
         const auto &source = std::get<Place>(place);
         return read_stored_value(source.address, *source.type,
-                                 StorageOrigin::SourcePlace);
+                                 StorageOrigin::SourcePlace, destination);
     }
     // 二元运算先求值两侧，再按源类型选择指令。
     if (const auto *binary =
@@ -55,24 +50,28 @@ GenerationContext::emit_expression(const Expression &expression, ResultUse use) 
     // as 转换只改源类型或把 bool 零扩展，不引入数值转换。
     if (const auto *cast = dynamic_cast<const CastExpression *>(&expression))
         return emit_cast(*cast);
-    // 排除局部路径后，只剩字面量和编译期常量路径。
-    if (dynamic_cast<const IntegerLiteral *>(&expression) ||
-        dynamic_cast<const BooleanLiteral *>(&expression) ||
-        dynamic_cast<const PathExpression *>(&expression)) {
-        return emit_constant(expression);
-    }
+    // 整数的位模式由 sema 确定；bool 计算时使用一位，存储时才扩展。
+    if (const auto *literal = dynamic_cast<const IntegerLiteral *>(&expression))
+        return ir::Operand::constant(ir::Type::I32,
+                                     semantics.integer_literals.at(literal).bits);
+    if (const auto *boolean = dynamic_cast<const BooleanLiteral *>(&expression))
+        return ir::Operand::constant(ir::Type::I1, boolean->value ? 1u : 0u);
+    // 局部路径已按 place 处理，剩下的是编译期常量路径。
+    if (const auto *path = dynamic_cast<const PathExpression *>(&expression))
+        return emit_constant(*path);
 
     // 结构体和数组构造返回独立临时存储。
     if (const auto *structure =
             dynamic_cast<const StructExpression *>(&expression))
-        return emit_struct(*structure);
+        return emit_struct(*structure, destination);
     if (const auto *array = dynamic_cast<const ArrayExpression *>(&expression))
-        return emit_array(*array);
+        return emit_array(*array, destination);
 
     // return 不需要也不能产生操作数，只结束当前路径。
     if (const auto *return_expression =
             dynamic_cast<const ReturnExpression *>(&expression))
-        return emit_return(*return_expression);
+        return emit_return_value(return_expression->value.get(),
+                                 {return_expression, UseKind::ReturnValue, 0});
     // break/continue 只改变控制流，跳转后当前路径结束。
     if (const auto *break_expression =
             dynamic_cast<const BreakExpression *>(&expression))
@@ -80,20 +79,27 @@ GenerationContext::emit_expression(const Expression &expression, ResultUse use) 
     if (dynamic_cast<const ContinueExpression *>(&expression))
         return emit_continue();
 
-    // 调用表达式由统一的目标解析和参数求值逻辑生成。
+    // 调用仍先求值接收者和实参，再使用私有位置接收聚合结果。
     if (const auto *call = dynamic_cast<const CallExpression *>(&expression))
-        return emit_call(*call);
+        return evaluate_arguments_and_call(*call, semantics.ordinary_calls.at(call),
+                                           call->arguments, {}, destination);
     // 点方法先按已选路径调整接收者，再复用普通调用的实参和结果处理。
     if (const auto *method =
-            dynamic_cast<const MethodCallExpression *>(&expression))
-        return emit_method_call(*method);
+            dynamic_cast<const MethodCallExpression *>(&expression)) {
+        const auto &resolved = semantics.method_calls.at(method);
+        auto receiver = emit_receiver(*method->receiver, resolved);
+        if (path_ended(receiver))
+            return receiver;
+        return evaluate_arguments_and_call(*method, resolved.target, method->arguments,
+                                           {receiver}, destination);
+    }
 
     if (const auto *if_expression =
             dynamic_cast<const IfExpression *>(&expression))
-        return emit_if(*if_expression, use);
+        return emit_if(*if_expression, use, destination);
     // loop 的值来自 break 写入的结果 slot；unit/never 不分配数据 slot。
     if (const auto *loop = dynamic_cast<const LoopExpression *>(&expression))
-        return emit_loop(*loop, use);
+        return emit_loop(*loop, use, destination);
 
     // 显式 unit 不需要生成 IR 指令。
     if (dynamic_cast<const UnitExpression *>(&expression))
@@ -115,9 +121,7 @@ GenerationContext::emit_expression(const Expression &expression, ResultUse use) 
         // 块用于循环体等结果被丢弃的位置时，尾表达式自身可能是有类型的发散值。
         if (!block->tail)
             return UnitResult{};
-        return use == ResultUse::Value
-                   ? emit_value(*block->tail)
-                   : emit_discarded_expression(*block->tail);
+        return emit_expression(*block->tail, use, destination);
     }
     throw UnsupportedLowering("此表达式");
 }
@@ -162,7 +166,8 @@ void GenerationContext::emit_function_body(const FunctionSymbol &function,
     // 聚合返回的第一个降级形参由调用者提供，不属于源函数形参。
     std::size_t argument_index = ir_function.abi.result_storage ? 1 : 0;
     const auto &parameter_locals = semantics.function_locals.at(function.id);
-    // 聚合实参已是调用方的私有快照；其余参数（含引用）仍需可取址的 slot。
+    // 按值聚合实参已放入调用方准备的独立存储；引用参数只传地址，不复制目标。
+    // 非聚合参数仍需自己的 slot，以便函数体对参数取址。
     const auto bind_parameter = [&](LocalId local) {
         const auto &type = semantics.locals[local.index].type;
         const auto argument = ir_function.argument(argument_index++);

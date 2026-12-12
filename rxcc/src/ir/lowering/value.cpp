@@ -48,9 +48,12 @@ ir::Type lower_value_type(const SemanticType &type) {
     throw std::logic_error("该源类型不能映射为单个 IR 操作数");
 }
 
-// 按存储类型和对齐分配入口 slot；标量和聚合使用同一套布局服务。
+// 有私有目标时直接复用；否则按存储类型和对齐分配入口 slot。
 ir::Operand
-GenerationContext::allocate_storage_slot(const ir::StorageType &storage_type) {
+GenerationContext::allocate_storage_slot(const ir::StorageType &storage_type,
+                                         std::optional<ir::Operand> destination) {
+    if (destination)
+        return *destination;
     return builder.entry_alloca(storage_type,
                                 layout_service.layout(storage_type).alignment);
 }
@@ -61,33 +64,20 @@ ir::Operand GenerationContext::allocate_slot(ir::Type value_type) {
         ir::StorageType::scalar(ir::scalar_storage_type(value_type)));
 }
 
-// 把字面量或常量路径生成为 IR 操作数；局部路径走统一的 place 读取。
-ir::Operand GenerationContext::emit_constant(const Expression &expression) {
-    // 整数文字直接使用语义阶段保存的类型和位模式。
-    if (const auto *literal =
-            dynamic_cast<const IntegerLiteral *>(&expression)) {
-        const auto &literal_record = semantics.integer_literals.at(literal);
-        return ir::Operand::constant(ir::Type::I32, literal_record.bits);
-    }
-    // true/false 直接生成 i1 常量，false 为 0，true 为 1。
-    if (const auto *boolean =
-            dynamic_cast<const BooleanLiteral *>(&expression)) {
-        return ir::Operand::constant(ir::Type::I1, boolean->value ? 1u : 0u);
-    }
-    const auto &path = static_cast<const PathExpression &>(expression);
+// 把编译期常量路径生成为 IR 操作数；局部路径走统一的 place 读取。
+ir::Operand GenerationContext::emit_constant(const PathExpression &path) {
     const auto &target = semantics.paths.at(&path);
     // 常量路径从已求值缓存取值，不生成运行时存储。
     const auto constant_id = std::get<ConstantId>(target);
     const auto &value = semantics.constants[constant_id.index]->evaluated;
-    uint32_t bits = 0;
-    // bool 缓存保存 true/false，先转成 0/1；整数区分有符号与无符号表示。
-    if (value.type.kind == SemanticType::Kind::Bool)
-        bits = std::get<bool>(value.value) ? 1u : 0u;
-    else if (value.type.int_kind == SemanticType::IntKind::I32 ||
-             value.type.int_kind == SemanticType::IntKind::Isize)
-        bits = static_cast<uint32_t>(std::get<int64_t>(value.value));
+    uint32_t bits;
+    // 直接读取语义阶段确定的值；整数保留低 32 位，bool 转成 0/1。
+    if (const auto *signed_value = std::get_if<int64_t>(&value.value))
+        bits = static_cast<uint32_t>(*signed_value);
+    else if (const auto *unsigned_value = std::get_if<uint64_t>(&value.value))
+        bits = static_cast<uint32_t>(*unsigned_value);
     else
-        bits = static_cast<uint32_t>(std::get<uint64_t>(value.value));
+        bits = std::get<bool>(value.value);
     return ir::Operand::constant(lower_value_type(value.type), bits);
 }
 

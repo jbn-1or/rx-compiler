@@ -1,4 +1,5 @@
-// 检查模块的目标配置、函数和块的 ID、参数和返回类型，以及值是否先定义后使用。
+// 检查模块中的类型布局、函数和块、指令类型，以及值是否先定义后使用。
+// builder 检查每次构建操作；这里独立检查整个模块，不重复检查源程序语义。
 // 跨块使用还要检查定义块是否支配使用块；不修改被检查的模块。
 
 #include "ir/check.hpp"
@@ -17,7 +18,18 @@ bool report_error(std::ostream &diagnostics, const Function &function,
     return false;
 }
 
-// 记录一个 SSA 值在哪里定义：参数和入口分配在入口正文之前，
+// 判断存储类型能否计算出有限布局；具体诊断由调用处决定。
+bool has_valid_layout(LayoutService &layouts, const StorageType &type) {
+    try {
+        (void)layouts.layout(type);
+        return true;
+    } catch (const std::logic_error &) {
+        return false;
+    }
+}
+
+// SSA 值可以理解成只写一次的名字，例如 %v0 = add i32 1, 2。
+// 记录这个名字在哪里定义：参数和入口分配在入口正文之前，
 // 普通指令结果记录所属块及块内顺序。
 struct DefinitionLocation {
     std::size_t block = 0; // 定义所在块的下标；入口前定义的值固定为 0。
@@ -105,12 +117,9 @@ bool check_entry_allocas(LayoutService &layouts, const Function &function,
             return report_error(diagnostics, function,
                                 "入口 alloca 类型、对齐或结果无效");
         // 聚合 alloca 还必须在模块类型表完成后能算出有限布局。
-        try {
-            (void)layouts.layout(allocation.storage_type);
-        } catch (const std::logic_error &) {
+        if (!has_valid_layout(layouts, allocation.storage_type))
             return report_error(diagnostics, function,
                                 "入口 alloca 聚合布局无效");
-        }
     }
     return true;
 }
@@ -200,12 +209,9 @@ bool check_instruction(const Module &module, LayoutService &layouts,
         if (!valid_member_index(module, gep->source_type, gep->member_index))
             return report_error(diagnostics, function,
                                 "getelementptr 下标与源存储类型不匹配");
-        try {
-            (void)layouts.layout(gep->source_type);
-        } catch (const std::logic_error &) {
+        if (!has_valid_layout(layouts, gep->source_type))
             return report_error(diagnostics, function,
                                 "getelementptr 源存储类型布局无效");
-        }
         if (instruction.result_type != Type::Ptr || !instruction.result ||
             gep->base.type != Type::Ptr ||
             !available(gep->base))
@@ -234,24 +240,20 @@ bool check_block(const Module &module, LayoutService &layouts, const Function &f
             return false;
     // 终结指令在所有普通指令之后使用操作数。
     const auto &terminator = *block.terminator;
+    const auto available = [&](const Operand &operand) {
+        return operand_available(function, definitions, dominators, block_index,
+                                 block.instructions.size(), operand);
+    };
     // ret 的值也要先定义，并与函数返回类型相同；没有值时函数必须返回 void。
     if (const auto *return_instruction = std::get_if<Return>(&terminator)) {
         const auto &value = return_instruction->value;
-        const auto result_type = function.abi.result;
-        if (value) {
-            if (value->type != result_type ||
-                !operand_available(function, definitions, dominators,
-                                   block_index, block.instructions.size(), *value))
-                return report_error(diagnostics, function,
-                                    "ret 的操作数、定义位置或返回类型无效");
-        } else if (result_type != Type::Void) {
+        const auto actual_type = value ? value->type : Type::Void;
+        if (actual_type != function.abi.result || (value && !available(*value)))
             return report_error(diagnostics, function,
                                 "ret 的操作数、定义位置或返回类型无效");
-        }
     } else if (const auto *conditional = std::get_if<ConditionalBranch>(&terminator)) {
         if (conditional->condition.type != Type::I1 ||
-            !operand_available(function, definitions, dominators, block_index,
-                               block.instructions.size(), conditional->condition))
+            !available(conditional->condition))
             return report_error(diagnostics, function,
                                 "condbr 的条件类型或定义位置无效");
     }
@@ -322,26 +324,29 @@ bool build_cfg(const Function &function, ControlFlowGraph &graph,
     return true;
 }
 
-// 只在完整、有效的 CFG 上计算支配关系。
+// CFG 记录块之间的跳转；例如入口分成左右两路，再汇合到同一个块。
+// 支配是“必经”：从入口到汇合块必经入口，却不一定经过左边的块。
+// 只在完整、有效的 CFG 上计算，供跨块使用值时检查定义是否必经。
 DominatorTable analyze_dominance(const ControlFlowGraph &graph) {
     const auto block_count = graph.successors.size();
     std::vector<bool> reachable(block_count, false);
     DominatorTable dominators(block_count, std::vector<bool>(block_count, false));
     // 入口块是唯一的起点；不可达块不会进入后面的支配集合计算。
-    std::vector<std::size_t> work{0};
+    std::vector<std::size_t> pending_blocks{0};
     reachable[0] = true;
-    while (!work.empty()) {
-        const auto current = work.back();
-        work.pop_back();
-        for (const auto next : graph.successors[current]) {
-            if (reachable[next])
+    while (!pending_blocks.empty()) {
+        const auto current_block = pending_blocks.back();
+        pending_blocks.pop_back();
+        for (const auto next_block : graph.successors[current_block]) {
+            if (reachable[next_block])
                 continue;
-            reachable[next] = true;
-            work.push_back(next);
+            reachable[next_block] = true;
+            pending_blocks.push_back(next_block);
         }
     }
 
-    // Dom(entry) = {entry}；其余可达块先初始化为全部可达块，再反复求交。
+    // 入口只能由自己支配。其余可达块先假定所有可达块都必经，
+    // 再根据前驱不断排除不一定经过的块，直到结果不再变化。
     for (std::size_t block_index = 1; block_index < block_count; ++block_index)
         if (reachable[block_index])
             dominators[block_index] = reachable;
@@ -354,21 +359,21 @@ DominatorTable analyze_dominance(const ControlFlowGraph &graph) {
              ++block_index) {
             if (!reachable[block_index])
                 continue;
-            // 支配者只能是可达块，从这个全集开始与每个可达前驱求交。
-            auto intersection = reachable;
+            // 到当前块可能经过任一可达前驱，因此只保留每条路都经过的块。
+            auto common_dominators = reachable;
             for (const auto predecessor : graph.predecessors[block_index]) {
                 if (!reachable[predecessor])
                     continue;
                 for (std::size_t candidate = 0; candidate < block_count;
                      ++candidate)
-                    intersection[candidate] =
-                        intersection[candidate] &&
+                    common_dominators[candidate] =
+                        common_dominators[candidate] &&
                         dominators[predecessor][candidate];
             }
             // 每个块支配自己，即使所有前驱的交集里暂时没有它。
-            intersection[block_index] = true;
-            if (intersection != dominators[block_index]) {
-                dominators[block_index] = intersection;
+            common_dominators[block_index] = true;
+            if (common_dominators != dominators[block_index]) {
+                dominators[block_index] = common_dominators;
                 changed = true;
             }
         }
@@ -382,14 +387,9 @@ bool check_abi(LayoutService &layouts, const Function &function,
     const auto &abi = function.abi;
     if (!valid_function_abi(abi))
         return report_error(diagnostics, function, "函数 ABI 形状无效");
-    if (abi.result_storage) {
-        try {
-            (void)layouts.layout(*abi.result_storage);
-        } catch (const std::logic_error &) {
-            return report_error(diagnostics, function,
-                                "聚合返回存储布局无效");
-        }
-    }
+    if (abi.result_storage && !has_valid_layout(layouts, *abi.result_storage))
+        return report_error(diagnostics, function,
+                            "聚合返回存储布局无效");
     return true;
 }
 
@@ -403,9 +403,8 @@ bool check_function(const Module &module, LayoutService &layouts, const Function
         return false;
     if (function.is_declaration())
         return check_declaration(function, diagnostics);
-    if (!check_entry_allocas(layouts, function, definitions, diagnostics))
-        return false;
-    if (!collect_instruction_definitions(function, definitions, diagnostics))
+    if (!check_entry_allocas(layouts, function, definitions, diagnostics) ||
+        !collect_instruction_definitions(function, definitions, diagnostics))
         return false;
     // 每个记录了类型的值都必须对应签名参数或某条指令的结果。
     if (std::find(definitions.begin(), definitions.end(), std::nullopt) != definitions.end())
